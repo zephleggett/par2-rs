@@ -12,6 +12,7 @@ license = "MIT OR Apache-2.0"
 keywords = ["par2", "parity", "repair", "verification", "reed-solomon"]
 categories = ["compression", "filesystem"]
 exclude = [
+    ".env*",
     ".claude/",
     ".github/",
     "scripts/",
