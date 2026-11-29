@@ -51,6 +51,12 @@ RUST_LOG=info cargo run --release --bin repair myfiles.par2
 
 ### Library
 
+Published on crates.io as [`par2rs`](https://crates.io/crates/par2rs); the import path is `par2_rs`.
+
+```bash
+cargo add par2rs
+```
+
 ```rust
 use par2_rs::{Par2Repairer, Result};
 use std::path::Path;

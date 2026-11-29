@@ -1,6 +1,6 @@
 [package]
-name = "par2-rs"
-version = "0.4.0"
+name = "par2rs"
+version = "0.4.1"
 edition = "2021"
 rust-version = "1.87.0"
 authors = ["zephleggett"]
@@ -13,10 +13,17 @@ keywords = ["par2", "parity", "repair", "verification", "reed-solomon"]
 categories = ["compression", "filesystem"]
 exclude = [
     ".claude/",
+    ".github/",
+    "scripts/",
     "tests/data/",
     "docs/",
     "tmp/",
 ]
+
+# The package is published as `par2rs` (the name `par2-rs` was taken on
+# crates.io); the library keeps its original import path.
+[lib]
+name = "par2_rs"
 
 [dependencies]
 # Use asm feature only on Unix (Linux/macOS) - not supported on Windows
