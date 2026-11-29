@@ -48,6 +48,9 @@ jobs:
             --exclude-files 'benches/*' \
             --exclude-files 'src/bin/*'
 
+      - name: Show which SIMD kernels this runner exercised
+        run: cargo test --release kernels_match_scalar -- --nocapture
+
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@v4
         with:
@@ -89,13 +92,13 @@ jobs:
         run: cargo clippy --all-targets --all-features -- -D warnings
 
   msrv:
-    name: MSRV (1.87.0)
+    name: MSRV (1.89.0)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Rust 1.87.0
-        uses: dtolnay/rust-toolchain@1.87.0
+      - name: Install Rust 1.89.0
+        uses: dtolnay/rust-toolchain@1.89.0
 
       - name: Cache cargo artifacts
         uses: Swatinem/rust-cache@v2

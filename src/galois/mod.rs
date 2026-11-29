@@ -7,26 +7,20 @@
 //! multiplication and division operations. Tables are initialized once on first use
 //! and are thread-safe.
 //!
-//! # SIMD Optimization
+//! # Kernels
 //!
-//! SIMD-optimized batch operations are available on x86-64 (AVX2, SSSE3, PCLMUL)
-//! and AArch64 (NEON, PMULL) with runtime feature detection and automatic fallback to scalar code.
+//! Encoding and repair run on [`muladd_rows`], a matrix multiply-accumulate
+//! over raw symbol bytes, with one kernel per architecture behind it:
 //!
-//! ## Platform Support
+//! - `neon`: AArch64. PMULL with one reduction per eight sources, and nibble
+//!   tables for a single source.
+//! - `x86`: x86-64. GFNI bit matrices or PSHUFB nibble tables at 128, 256 or
+//!   512 bits, chosen at runtime.
+//! - `scalar`: everything else, and the bytes that do not fill a vector step.
 //!
-//! - **ARM (AArch64)**: NEON, PMULL with crypto extensions
-//! - **x86-64**: SSE2, SSSE3, AVX2, PCLMUL
-//! - **Scalar**: Portable fallback for all architectures
-//!
-//! All implementations use runtime feature detection with automatic fallback.
-//!
-//! # Module Organization
-//!
-//! - `core`: Core GF(2^16) operations, tables, and constants
-//! - `scalar`: Scalar (non-SIMD) implementations
-//! - `simd`: Platform-specific SIMD implementations with unified dispatch
-//! - `region`: Region-based processing for cache-efficient Reed-Solomon
-//! - `tests`: Test suite
+//! The older `u16` slice functions ([`gf_mul_slice`], [`gf_muladd_column`] and
+//! the [`simd`] strategy registry behind them on x86-64) are kept as public
+//! API but are no longer used by the library's own pipelines.
 
 // Submodules
 pub(crate) mod core;
@@ -36,6 +30,21 @@ pub mod simd;
 // Safe NEON kernels with deferred reduction (the AArch64 hot path)
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 mod neon;
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+use neon as kernel;
+
+// Safe x86-64 kernels: GFNI affine and PSHUFB shuffle at 128/256/512 bits
+#[cfg(target_arch = "x86_64")]
+mod x86;
+#[cfg(target_arch = "x86_64")]
+use x86 as kernel;
+
+// Everything else: no vector kernel, the shared scalar loop does all the work
+#[cfg(not(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_endian = "little")
+)))]
+use scalar::portable as kernel;
 
 // Region-based processing
 pub mod region;
@@ -87,62 +96,133 @@ pub fn gf_mul_slice(scalar: u16, data: &mut [u16]) {
 /// Automatically selects the best implementation based on runtime CPU features.
 #[inline]
 pub fn gf_muladd(dst: &mut [u16], src: &[u16], scalar: u16) {
-    init_tables(); // Ensure tables are initialized
+    let len = dst.len().min(src.len());
 
-    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-    {
-        let len = dst.len().min(src.len());
-        muladd_multi_bytes(
-            bytemuck::cast_slice_mut(&mut dst[..len]),
-            &[bytemuck::cast_slice(&src[..len])],
-            &[scalar],
-        );
+    #[cfg(target_endian = "little")]
+    muladd_multi_bytes(
+        bytemuck::cast_slice_mut(&mut dst[..len]),
+        &[bytemuck::cast_slice(&src[..len])],
+        &[scalar],
+    );
+
+    #[cfg(not(target_endian = "little"))]
+    scalar::gf_muladd_scalar(&mut dst[..len], &src[..len], scalar);
+}
+
+/// A set of coefficients together with whatever the active kernel multiplies
+/// with (affine matrices or nibble tables on x86-64; nothing extra elsewhere).
+/// Built once per batch, because converting a coefficient costs about as much
+/// as multiplying a few hundred bytes.
+pub(crate) struct Prepared<'a> {
+    coeffs: &'a [u16],
+    operands: Vec<u64>,
+    /// `u64` words of `operands` per coefficient.
+    stride: usize,
+}
+
+/// The part of a [`Prepared`] set covering some rows of the coefficient matrix.
+#[derive(Clone, Copy)]
+pub(crate) struct Rows<'a> {
+    pub(crate) coeffs: &'a [u16],
+    /// Empty for kernels that multiply by the raw coefficients.
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    pub(crate) operands: &'a [u64],
+}
+
+impl<'a> Prepared<'a> {
+    pub(crate) fn new(coeffs: &'a [u16]) -> Self {
+        use rayon::prelude::*;
+        /// Coefficients converted per parallel task.
+        const CHUNK: usize = 1024;
+
+        let stride = kernel::stride();
+        let mut operands = vec![0u64; coeffs.len() * stride];
+        if stride > 0 {
+            if coeffs.len() <= CHUNK {
+                kernel::prepare(coeffs, &mut operands);
+            } else {
+                operands
+                    .par_chunks_mut(CHUNK * stride)
+                    .zip(coeffs.par_chunks(CHUNK))
+                    .for_each(|(out, coeffs)| kernel::prepare(coeffs, out));
+            }
+        }
+        Self {
+            coeffs,
+            operands,
+            stride,
+        }
     }
 
-    #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
-    {
-        let registry = get_registry();
-        if let Some(strategy) = registry.get_selected() {
-            unsafe {
-                strategy.muladd(dst, src, scalar);
-            }
-        } else {
-            scalar::gf_muladd_scalar(dst, src, scalar);
+    /// The coefficients in `range`, which must cover whole rows.
+    pub(crate) fn rows(&self, range: std::ops::Range<usize>) -> Rows<'_> {
+        Rows {
+            coeffs: &self.coeffs[range.clone()],
+            operands: &self.operands[range.start * self.stride..range.end * self.stride],
         }
     }
 }
 
 /// Matrix multiply-accumulate over raw little-endian symbol bytes:
-/// `dsts[r] ^= Σ coefficients[r·n + j] · sources[j]` with `n = sources.len()`.
+/// `dsts[r] ^= Σ rows[r·n + j] · sources[j]` with `n = sources.len()`.
 ///
-/// This is the workhorse of both encoding and decoding on AArch64. The
-/// unreduced products of up to eight sources are XORed together before a single
-/// modular reduction (see [`neon`]), and the kernel reads symbols straight from
-/// file bytes, so callers need no `u8` <-> `u16` conversion pass. `scratch` is
-/// working memory the caller keeps between calls.
+/// This is the workhorse of both encoding and decoding. Every row consumes
+/// the same sources, so the kernels split them into byte planes once and
+/// reuse that for every row, and they read symbols straight from file bytes,
+/// so callers need no `u8` <-> `u16` conversion pass. The kernel handles
+/// whole vector steps and the scalar loop finishes whatever is left.
+/// `scratch` is working memory the caller keeps between calls.
 ///
 /// All slices must share one even length.
-#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-#[inline]
 pub(crate) fn muladd_rows(
     dsts: &mut [&mut [u8]],
     sources: &[&[u8]],
-    coefficients: &[u16],
+    rows: Rows<'_>,
     scratch: &mut Vec<u8>,
 ) {
+    let n = sources.len();
+    assert_eq!(
+        rows.coeffs.len(),
+        dsts.len() * n,
+        "one coefficient per (row, source)"
+    );
+    if n == 0 || dsts.is_empty() {
+        return;
+    }
+    let len = sources[0].len();
+    assert!(
+        len.is_multiple_of(2),
+        "length must be a whole number of symbols"
+    );
+    assert!(
+        sources.iter().all(|s| s.len() == len) && dsts.iter().all(|d| d.len() == len),
+        "all blocks must share one length"
+    );
     init_tables();
-    // SAFETY: NEON is a mandatory feature of every AArch64 target Rust's std supports.
-    unsafe {
-        neon::muladd_rows(dsts, sources, coefficients, scratch);
+
+    let body = match kernel::step() {
+        0 => 0,
+        step => len - len % step,
+    };
+    if body > 0 {
+        kernel::muladd_rows(dsts, sources, rows, body, scratch);
+    }
+    if body < len {
+        scalar::muladd_rows_bytes_from(dsts, sources, rows.coeffs, body);
     }
 }
 
 /// Multi-source multiply-accumulate over raw little-endian symbol bytes:
 /// `dst ^= Σ coefficients[j] · sources[j]`.
-#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-#[inline]
+#[cfg(target_endian = "little")]
 fn muladd_multi_bytes(dst: &mut [u8], sources: &[&[u8]], coefficients: &[u16]) {
-    muladd_rows(&mut [dst], sources, coefficients, &mut Vec::new());
+    let prepared = Prepared::new(coefficients);
+    muladd_rows(
+        &mut [dst],
+        sources,
+        prepared.rows(0..coefficients.len()),
+        &mut Vec::new(),
+    );
 }
 
 /// Column-wise multiply-accumulate
@@ -191,31 +271,16 @@ pub fn gf_muladd_column(destinations: &mut [&mut [u16]], source: &[u16], coeffic
 /// Accumulates contributions from multiple sources: dst ^= Σ(src[i] * coeff[i])
 #[inline]
 pub fn gf_muladd_multi(dst: &mut [u16], sources: &[&[u16]], coefficients: &[u16]) {
-    init_tables();
+    assert_eq!(sources.len(), coefficients.len());
 
-    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[cfg(target_endian = "little")]
     {
-        assert_eq!(sources.len(), coefficients.len());
         let byte_sources: Vec<&[u8]> = sources.iter().map(|s| bytemuck::cast_slice(s)).collect();
         muladd_multi_bytes(bytemuck::cast_slice_mut(dst), &byte_sources, coefficients);
     }
 
-    // On x86, use SIMD muladd for each source
-    #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
-    {
-        let registry = get_registry();
-        if let Some(strategy) = registry.get_selected() {
-            for (src, &coeff) in sources.iter().zip(coefficients.iter()) {
-                if coeff != 0 {
-                    unsafe {
-                        strategy.muladd(dst, src, coeff);
-                    }
-                }
-            }
-        } else {
-            scalar::gf_muladd_multi_scalar(dst, sources, coefficients);
-        }
-    }
+    #[cfg(not(target_endian = "little"))]
+    scalar::gf_muladd_multi_scalar(dst, sources, coefficients);
 }
 
 /// Convert bytes to u16 values using SIMD when available
@@ -246,8 +311,8 @@ pub fn bytes_to_u16_simd_with_zero_flag(bytes: &[u8], output: &mut [u16]) -> boo
 
     // Scalar implementation with zero check - adequate performance for this operation
     let mut all_zero = true;
-    for (i, chunk) in bytes.chunks_exact(2).enumerate() {
-        let val = u16::from_le_bytes([chunk[0], chunk[1]]);
+    for (i, &pair) in bytes.as_chunks::<2>().0.iter().enumerate() {
+        let val = u16::from_le_bytes(pair);
         output[i] = val;
         if val != 0 {
             all_zero = false;

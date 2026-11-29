@@ -54,12 +54,16 @@ mod encoder;
 pub mod galois;
 pub mod hash;
 mod info;
+mod matrix;
 mod par2_rs;
 mod parser;
 mod repair;
 mod verify;
 mod volumes;
 mod writer;
+
+#[cfg(test)]
+mod test_util;
 
 pub mod error;
 

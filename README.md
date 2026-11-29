@@ -15,7 +15,7 @@ cd par2-rs
 cargo build --release
 ```
 
-Requires Rust 1.87.0 or later.
+Requires Rust 1.89.0 or later.
 
 ## Usage
 
@@ -103,7 +103,7 @@ Apple M1 Pro, 1 GiB of random data, 10% redundancy, 100 MiB damaged, same block 
 | Verify | 0.13 s | 1.8 s |
 | Repair | 2.0 s | 7.3 s |
 
-x86 SIMD implementations (PCLMUL, AVX2, SSSE3) pass correctness tests but have not been benchmarked on physical hardware.
+The x86-64 kernels (GFNI, AVX-512, AVX2, SSSE3) are tested in CI; on x86-64 create and repair are still slower than par2cmdline-turbo.
 
 ## Platform Support
 
@@ -115,7 +115,7 @@ x86 SIMD implementations (PCLMUL, AVX2, SSSE3) pass correctness tests but have n
 
 ## SIMD Strategies
 
-The library automatically selects the best available SIMD implementation at runtime. Strategies are ranked by priority (highest wins).
+The library automatically selects the best available SIMD implementation at runtime.
 
 ### ARM64
 
@@ -126,15 +126,15 @@ The library automatically selects the best available SIMD implementation at runt
 
 ### x86-64
 
-| Strategy | Priority | Requirements |
-|----------|----------|--------------|
-| AVX2-Shuffle | Optimal | AVX2. 256-bit nibble shuffle tables with shuffle2x format. |
-| AVX2-PCLMUL | Optimal | AVX2 + PCLMUL. 256-bit carry-less multiplication. |
-| PCLMUL | Advanced | PCLMUL + SSE4.1. 128-bit carry-less multiplication with Barrett reduction. |
-| SSSE3 | Enhanced | SSSE3. Shuffle-based table lookup. |
-| SSE2 | Basic | SSE2. Baseline x86-64 SIMD. |
+| Kernel | Requirements |
+|--------|--------------|
+| GFNI, 512-bit | GFNI + AVX-512 (F, BW). Bit-matrix multiplication with `GF2P8AFFINEQB`. |
+| GFNI, 256-bit | GFNI + AVX2. |
+| Shuffle, 512-bit | AVX-512 (F, BW). Nibble table lookup with `PSHUFB`. |
+| Shuffle, 256-bit | AVX2. |
+| Shuffle, 128-bit | SSSE3. |
 
-When multiple strategies share the same priority, the first registered one wins. On most modern x86 CPUs, AVX2-Shuffle is selected.
+The first kernel the CPU supports is used. Set `PAR2_X86_KERNEL` to `gfni-avx512`, `gfni-avx2`, `shuffle-avx512`, `shuffle-avx2`, `shuffle-ssse3` or `scalar` to pick one for testing.
 
 ## Features
 

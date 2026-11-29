@@ -235,8 +235,8 @@ fn padding(tail: &[u8], total_len: u64) -> ([u8; 128], usize) {
 #[inline]
 fn digest_bytes(state: [u32; 4]) -> [u8; 16] {
     let mut out = [0u8; 16];
-    for (chunk, word) in out.chunks_exact_mut(4).zip(state) {
-        chunk.copy_from_slice(&word.to_le_bytes());
+    for (chunk, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(state) {
+        *chunk = word.to_le_bytes();
     }
     out
 }
@@ -388,17 +388,7 @@ mod tests {
         d.iter().map(|b| format!("{b:02x}")).collect()
     }
 
-    fn pattern(len: usize, seed: u32) -> Vec<u8> {
-        let mut x = seed.wrapping_mul(2_654_435_761).wrapping_add(1);
-        (0..len)
-            .map(|_| {
-                x ^= x << 13;
-                x ^= x >> 17;
-                x ^= x << 5;
-                (x >> 24) as u8
-            })
-            .collect()
-    }
+    use crate::test_util::pseudo_random_bytes as pattern;
 
     #[test]
     fn rfc1321_vectors() {

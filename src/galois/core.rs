@@ -90,6 +90,78 @@ pub fn init_tables() {
     });
 }
 
+/// `c · x^k` for `k` in `0..16`: where multiplication by `c` sends each bit of
+/// a symbol. Multiplication by a constant is linear over GF(2), so these 16
+/// values describe it completely; every SIMD kernel derives its tables or
+/// matrices from them.
+pub(crate) fn mul_basis(c: u16) -> [u16; 16] {
+    let mut basis = [0u16; 16];
+    let mut value = c;
+    for b in &mut basis {
+        *b = value;
+        value = (value << 1)
+            ^ if value & 0x8000 != 0 {
+                PRIMITIVE_POLY as u16
+            } else {
+                0
+            };
+    }
+    basis
+}
+
+/// `products[n][v] = c · (v << 4n)`: the product of every value of every
+/// nibble of a symbol. A symbol's product is the XOR of its four entries.
+pub(crate) fn nibble_products(c: u16) -> [[u16; 16]; 4] {
+    let basis = mul_basis(c);
+    let mut products = [[0u16; 16]; 4];
+    for (nibble, table) in products.iter_mut().enumerate() {
+        // Each entry extends the one with its lowest set bit cleared.
+        for v in 1..16usize {
+            table[v] = table[v & (v - 1)] ^ basis[4 * nibble + v.trailing_zeros() as usize];
+        }
+    }
+    products
+}
+
+/// Transpose an 8x8 bit matrix stored one row per byte.
+#[cfg(any(test, target_arch = "x86_64"))]
+fn transpose8(mut m: u64) -> u64 {
+    let mut swap = |shift: u32, mask: u64| {
+        let t = (m ^ (m >> shift)) & mask;
+        m ^= t ^ (t << shift);
+    };
+    swap(7, 0x00AA_00AA_00AA_00AA);
+    swap(14, 0x0000_CCCC_0000_CCCC);
+    swap(28, 0x0000_0000_F0F0_F0F0);
+    m
+}
+
+/// Multiplication by `c` as four 8x8 bit matrices in `GF2P8AFFINEQB` operand
+/// form: `[low->low, high->low, low->high, high->high]`, where "low" and
+/// "high" are the bytes of a symbol. The product's low byte is
+/// `affine(low, m[0]) ^ affine(high, m[1])` and its high byte is
+/// `affine(low, m[2]) ^ affine(high, m[3])`.
+///
+/// The instruction computes result bit `i` as the parity of the input byte
+/// ANDed with matrix byte `7 - i`, so row `i` of each matrix is stored in
+/// byte `7 - i`.
+#[cfg(any(test, target_arch = "x86_64"))]
+pub(crate) fn affine_matrices(c: u16) -> [u64; 4] {
+    let basis = mul_basis(c);
+    let mut matrices = [0u64; 4];
+    for (m, (input_byte, output_byte)) in [(0, 0), (1, 0), (0, 1), (1, 1)].into_iter().enumerate() {
+        // Byte j holds, for input bit j, the output byte it contributes.
+        let mut columns = 0u64;
+        for j in 0..8 {
+            let image = (basis[8 * input_byte + j] >> (8 * output_byte)) as u8;
+            columns |= (image as u64) << (8 * j);
+        }
+        // Rows instead of columns, then row 0 into the top byte.
+        matrices[m] = transpose8(columns).swap_bytes();
+    }
+    matrices
+}
+
 /// Debug assertion helper to verify tables are initialized
 ///
 /// In debug builds, this panics if tables aren't initialized.
@@ -255,4 +327,51 @@ pub fn gf_pow(a: u16, n: usize) -> u16 {
     let log_a = log_table[a as usize] as usize;
     let log_result = (log_a * n) % (GF_SIZE - 1);
     exp_table[log_result]
+}
+
+#[cfg(test)]
+mod kernel_operand_tests {
+    use super::*;
+
+    /// `GF2P8AFFINEQB` on one byte, as specified: result bit `i` is the parity
+    /// of the input ANDed with matrix byte `7 - i` (the constant term is zero).
+    fn gf2p8affine(matrix: u64, x: u8) -> u8 {
+        (0..8).fold(0, |result, i| {
+            let row = (matrix >> (8 * (7 - i))) as u8;
+            result | ((((row & x).count_ones() & 1) as u8) << i)
+        })
+    }
+
+    fn coefficients() -> impl Iterator<Item = u16> {
+        [0u16, 1, 2, 0x100B, 0x8000, 0xFFFF]
+            .into_iter()
+            .chain((0..200u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u16))
+    }
+
+    #[test]
+    fn nibble_products_multiply() {
+        for c in coefficients() {
+            let products = nibble_products(c);
+            for x in (0..=u16::MAX).step_by(37) {
+                let via_tables = (0..4).fold(0u16, |acc, nibble| {
+                    acc ^ products[nibble][((x >> (4 * nibble)) & 0xf) as usize]
+                });
+                assert_eq!(via_tables, gf_mul(x, c), "c={c:#x} x={x:#x}");
+            }
+        }
+    }
+
+    #[test]
+    fn affine_matrices_multiply() {
+        for c in coefficients() {
+            let m = affine_matrices(c);
+            for x in (0..=u16::MAX).step_by(37) {
+                let (low, high) = (x as u8, (x >> 8) as u8);
+                let product_low = gf2p8affine(m[0], low) ^ gf2p8affine(m[1], high);
+                let product_high = gf2p8affine(m[2], low) ^ gf2p8affine(m[3], high);
+                let product = u16::from_le_bytes([product_low, product_high]);
+                assert_eq!(product, gf_mul(x, c), "c={c:#x} x={x:#x}");
+            }
+        }
+    }
 }

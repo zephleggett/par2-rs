@@ -2,7 +2,7 @@
 name = "par2rs"
 version = "0.4.1"
 edition = "2021"
-rust-version = "1.87.0"
+rust-version = "1.89.0"
 authors = ["zephleggett"]
 description = "Pure Rust PAR2 file verification and repair library with parallel processing"
 readme = "README.md"
@@ -30,7 +30,7 @@ name = "par2_rs"
 # Use asm feature only on Unix (Linux/macOS) - not supported on Windows
 md-5 = "0.10"
 crc32fast = "1.4"
-bytemuck = { version = "1.16", features = ["aarch64_simd"] }
+bytemuck = { version = "1.19", features = ["aarch64_simd", "avx512_simd"] }
 rayon = "1.10"
 thiserror = "1.0"
 tracing = "0.1"

@@ -3,9 +3,8 @@
 //! Every function here is a safe `#[target_feature(enable = "neon")]` function:
 //! the intrinsics it uses take and return vectors by value, and memory is only
 //! touched through bounds-checked slices (vectors are loaded and stored by
-//! value through `bytemuck`'s checked casts). The `unsafe` needed to enter
-//! NEON code from ordinary code lives in the dispatch functions of
-//! [`crate::galois`].
+//! value through `bytemuck`'s checked casts). The only `unsafe` is the call
+//! that enters NEON code from ordinary code.
 //!
 //! # Deferred reduction
 //!
@@ -31,7 +30,9 @@
 //! Symbols are little-endian `u16`s, so the kernels operate directly on the
 //! bytes read from disk with no conversion pass.
 
-use super::core::gf_mul;
+use super::core::{gf_mul, nibble_products};
+use super::scalar::muladd_multi_bytes_from as muladd_tail;
+use super::Rows;
 use core::arch::aarch64::*;
 
 /// Bytes handled per vector iteration (16 symbols).
@@ -237,30 +238,19 @@ fn muladd_group<const K: usize, const PLANAR: bool>(
     }
 }
 
-/// Length of the planar form of `len` source bytes: 48 bytes per whole
-/// 32-byte step, followed by the leftover bytes unchanged.
-#[inline]
-fn planar_len(len: usize) -> usize {
-    len / STEP * PLANAR_STEP + len % STEP
-}
-
-/// Write the planar form of `src` into `out` (`planar_len(src.len())` bytes).
+/// Write the planar form of whole steps of `src` into `out`.
 #[inline]
 #[target_feature(enable = "neon")]
 fn to_planar(src: &[u8], out: &mut [u8]) {
-    let steps = src.len() / STEP;
-    let (body, tail) = src.split_at(steps * STEP);
-    let (out_body, out_tail) = out.split_at_mut(steps * PLANAR_STEP);
-    for (s, o) in body
+    for (s, o) in src
         .chunks_exact(STEP)
-        .zip(out_body.chunks_exact_mut(PLANAR_STEP))
+        .zip(out.chunks_exact_mut(PLANAR_STEP))
     {
         let planes = split(s.try_into().expect("32 bytes"));
-        for (plane, bytes) in planes.into_iter().zip(o.chunks_exact_mut(16)) {
-            bytes.copy_from_slice(&bytemuck::cast::<_, [u8; 16]>(plane));
+        for (plane, bytes) in planes.into_iter().zip(o.as_chunks_mut::<16>().0) {
+            *bytes = bytemuck::cast(plane);
         }
     }
-    out_tail.copy_from_slice(tail);
 }
 
 /// Lookup tables for multiplying by one fixed coefficient, a nibble at a time.
@@ -280,27 +270,15 @@ struct NibbleTables {
 #[inline]
 #[target_feature(enable = "neon")]
 fn nibble_tables(c: u16) -> NibbleTables {
-    // basis[k] = c · x^k
-    let mut basis = [0u16; 16];
-    let mut value = c;
-    for b in &mut basis {
-        *b = value;
-        value = (value << 1) ^ if value & 0x8000 != 0 { 0x100B } else { 0 };
-    }
-
+    let products = nibble_products(c);
     let zero = vdupq_n_u8(0);
     let mut tables = NibbleTables {
         lo: [zero; 4],
         hi: [zero; 4],
     };
-    for nibble in 0..4 {
-        // products[x] = c · (x << 4·nibble), built from the entry with x's lowest bit cleared.
-        let mut products = [0u16; 16];
-        for x in 1..16usize {
-            products[x] = products[x & (x - 1)] ^ basis[4 * nibble + x.trailing_zeros() as usize];
-        }
-        tables.lo[nibble] = bytemuck::cast(products.map(|p| p as u8));
-        tables.hi[nibble] = bytemuck::cast(products.map(|p| (p >> 8) as u8));
+    for (nibble, table) in products.iter().enumerate() {
+        tables.lo[nibble] = bytemuck::cast(table.map(|p| p as u8));
+        tables.hi[nibble] = bytemuck::cast(table.map(|p| (p >> 8) as u8));
     }
     tables
 }
@@ -412,22 +390,6 @@ pub(crate) fn muladd_column(dsts: &mut [&mut [u8]], src: &[u8], coeffs: &[u16]) 
     }
 }
 
-/// Scalar multiply-accumulate for the bytes past the last whole vector step.
-fn muladd_tail(dst: &mut [u8], srcs: &[&[u8]], coeffs: &[u16], from: usize) {
-    for (src, &c) in srcs.iter().zip(coeffs) {
-        if c == 0 {
-            continue;
-        }
-        for (d, s) in dst[from..]
-            .chunks_exact_mut(2)
-            .zip(src[from..].chunks_exact(2))
-        {
-            let v = u16::from_le_bytes([d[0], d[1]]) ^ gf_mul(u16::from_le_bytes([s[0], s[1]]), c);
-            d.copy_from_slice(&v.to_le_bytes());
-        }
-    }
-}
-
 /// Run the deferred-reduction kernel over all sources in groups of 8/4/2/1.
 /// `step` is the source bytes per 32 destination bytes (32, or 48 if planar).
 #[inline]
@@ -451,96 +413,78 @@ fn muladd_groups<const PLANAR: bool>(dst_body: &mut [u8], srcs: &[&[u8]], coeffs
     groups!(1);
 }
 
-/// Multi-source multiply-accumulate: `dst ^= Σ coeffs[j] · srcs[j]`.
-///
-/// All slices must have the same even length. Symbols are little-endian `u16`.
+/// Multi-source multiply-accumulate over whole steps:
+/// `dst ^= Σ coeffs[j] · srcs[j]` for the first `dst.len()` bytes of each source.
+#[inline]
 #[target_feature(enable = "neon")]
-pub(crate) fn muladd_multi(dst: &mut [u8], srcs: &[&[u8]], coeffs: &[u16]) {
-    let len = dst.len();
-    assert_eq!(srcs.len(), coeffs.len(), "one coefficient per source");
-    assert!(
-        len.is_multiple_of(2),
-        "length must be a whole number of symbols"
-    );
-    assert!(
-        srcs.iter().all(|s| s.len() == len),
-        "sources must match destination length"
-    );
-
-    let body = len - len % STEP;
+fn muladd_multi(dst: &mut [u8], srcs: &[&[u8]], coeffs: &[u16]) {
     if srcs.len() < 4 {
         // Too few sources to amortize a reduction: use the table kernel.
         for (src, &c) in srcs.iter().zip(coeffs) {
-            muladd_single(&mut dst[..body], &src[..body], c);
+            muladd_single(dst, &src[..dst.len()], c);
         }
     } else {
-        muladd_groups::<false>(&mut dst[..body], srcs, coeffs);
-    }
-    if body < len {
-        muladd_tail(dst, srcs, coeffs, body);
+        muladd_groups::<false>(dst, srcs, coeffs);
     }
 }
 
-/// Matrix multiply-accumulate: `dsts[r] ^= Σ coeffs[r·n + j] · srcs[j]` for
-/// every row `r`, with `n = srcs.len()`.
-///
+/// Bytes per vector step (kernel interface, see [`crate::galois::muladd_rows`]).
+pub(crate) fn step() -> usize {
+    STEP
+}
+
+/// This kernel multiplies by the raw coefficients and needs no prepared operands.
+pub(crate) fn stride() -> usize {
+    0
+}
+
+pub(crate) fn prepare(_coeffs: &[u16], _out: &mut [u64]) {}
+
+/// Matrix multiply-accumulate over the first `body` bytes (whole steps) of
+/// every block: `dsts[r] ^= Σ coeffs[r·n + j] · srcs[j]`, `n = srcs.len()`.
+pub(crate) fn muladd_rows(
+    dsts: &mut [&mut [u8]],
+    srcs: &[&[u8]],
+    rows: Rows<'_>,
+    body: usize,
+    scratch: &mut Vec<u8>,
+) {
+    // SAFETY: NEON is a mandatory feature of every AArch64 target Rust's std supports.
+    unsafe { muladd_rows_neon(dsts, srcs, rows.coeffs, body, scratch) }
+}
+
 /// Every row consumes the same sources, so they are split into byte planes
 /// once (into `scratch`, which callers keep and reuse) and each row then runs
 /// the deferred-reduction kernel on the pre-split form. That removes the
 /// de-interleaving from the per-(row, source) inner loop. With fewer than
 /// four rows the split would not pay for itself and is skipped.
-///
-/// All slices must share one even length.
 #[target_feature(enable = "neon")]
-pub(crate) fn muladd_rows(
+fn muladd_rows_neon(
     dsts: &mut [&mut [u8]],
     srcs: &[&[u8]],
     coeffs: &[u16],
+    body: usize,
     scratch: &mut Vec<u8>,
 ) {
     let n = srcs.len();
-    assert_eq!(
-        coeffs.len(),
-        dsts.len() * n,
-        "one coefficient per (row, source)"
-    );
-    if n == 0 || dsts.is_empty() {
-        return;
-    }
-    let len = srcs[0].len();
-    assert!(
-        len.is_multiple_of(2),
-        "length must be a whole number of symbols"
-    );
-    assert!(
-        srcs.iter().all(|s| s.len() == len) && dsts.iter().all(|d| d.len() == len),
-        "all blocks must share one length"
-    );
-
-    // With only a few rows the split would not pay for itself.
     if dsts.len() < 4 {
         for (dst, row) in dsts.iter_mut().zip(coeffs.chunks_exact(n)) {
-            muladd_multi(dst, srcs, row);
+            muladd_multi(&mut dst[..body], srcs, row);
         }
         return;
     }
 
-    let planar = planar_len(len);
+    let planar = body / STEP * PLANAR_STEP;
     // Every byte is overwritten below, so only (re)size when the shape changes.
     if scratch.len() != n * planar {
         scratch.resize(n * planar, 0);
     }
     for (src, out) in srcs.iter().zip(scratch.chunks_exact_mut(planar)) {
-        to_planar(src, out);
+        to_planar(&src[..body], out);
     }
     let planar_srcs: Vec<&[u8]> = scratch.chunks_exact(planar).collect();
-
-    let body = len - len % STEP;
     for (dst, row) in dsts.iter_mut().zip(coeffs.chunks_exact(n)) {
         muladd_groups::<true>(&mut dst[..body], &planar_srcs, row);
-        if body < len {
-            muladd_tail(dst, srcs, row, body);
-        }
     }
 }
 
@@ -558,8 +502,7 @@ pub(crate) fn mul_slice(c: u16, data: &mut [u8]) {
         let (r0, r1) = lookup(&nibbles(d), &tables);
         store2(d, r0, r1);
     }
-    for d in chunks.into_remainder().chunks_exact_mut(2) {
-        let v = gf_mul(u16::from_le_bytes([d[0], d[1]]), c);
-        d.copy_from_slice(&v.to_le_bytes());
+    for d in chunks.into_remainder().as_chunks_mut::<2>().0 {
+        *d = gf_mul(u16::from_le_bytes(*d), c).to_le_bytes();
     }
 }

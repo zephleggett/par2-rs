@@ -127,8 +127,8 @@ fn test_bytes_to_u16_simd() {
         let mut expected = vec![0u16; bytes.len() / 2];
 
         // Compute expected using scalar method
-        for (i, chunk) in bytes.chunks_exact(2).enumerate() {
-            expected[i] = u16::from_le_bytes([chunk[0], chunk[1]]);
+        for (value, &pair) in expected.iter_mut().zip(bytes.as_chunks::<2>().0) {
+            *value = u16::from_le_bytes(pair);
         }
 
         // Use SIMD method

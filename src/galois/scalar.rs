@@ -121,8 +121,8 @@ pub fn bytes_to_u16_scalar(bytes: &[u8], output: &mut [u16]) {
         "bytes.len() must be 2x output.len()"
     );
 
-    for (i, chunk) in bytes.chunks_exact(2).enumerate() {
-        output[i] = u16::from_le_bytes([chunk[0], chunk[1]]);
+    for (value, &pair) in output.iter_mut().zip(bytes.as_chunks::<2>().0) {
+        *value = u16::from_le_bytes(pair);
     }
 }
 
@@ -139,6 +139,73 @@ pub fn u16_to_bytes_scalar(input: &[u16], bytes: &mut [u8]) {
         let offset = i * 2;
         bytes[offset] = val as u8;
         bytes[offset + 1] = (val >> 8) as u8;
+    }
+}
+
+/// `dst ^= Σ coefficients[j] · sources[j]` over little-endian symbol bytes,
+/// starting at byte `from`, one symbol at a time.
+///
+/// The SIMD kernels use this for the bytes that do not fill a whole vector
+/// step; targets without a SIMD kernel use it for everything.
+pub(crate) fn muladd_multi_bytes_from(
+    dst: &mut [u8],
+    sources: &[&[u8]],
+    coefficients: &[u16],
+    from: usize,
+) {
+    for (src, &c) in sources.iter().zip(coefficients) {
+        if c == 0 {
+            continue;
+        }
+        let symbols = dst[from..].as_chunks_mut::<2>().0.iter_mut();
+        for (d, &s) in symbols.zip(src[from..].as_chunks::<2>().0) {
+            *d = (u16::from_le_bytes(*d) ^ super::gf_mul(u16::from_le_bytes(s), c)).to_le_bytes();
+        }
+    }
+}
+
+/// Row-wise form of [`muladd_multi_bytes_from`]:
+/// `dsts[r] ^= Σ coefficients[r·n + j] · sources[j]` with `n = sources.len()`.
+pub(crate) fn muladd_rows_bytes_from(
+    dsts: &mut [&mut [u8]],
+    sources: &[&[u8]],
+    coefficients: &[u16],
+    from: usize,
+) {
+    for (dst, row) in dsts
+        .iter_mut()
+        .zip(coefficients.chunks_exact(sources.len()))
+    {
+        muladd_multi_bytes_from(dst, sources, row, from);
+    }
+}
+
+/// The kernel interface for targets without a SIMD kernel. It has no vector
+/// step, so the shared driver handles every byte with the scalar loop above.
+#[cfg(not(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_endian = "little")
+)))]
+pub(crate) mod portable {
+    use crate::galois::Rows;
+
+    pub(crate) fn step() -> usize {
+        0
+    }
+
+    pub(crate) fn stride() -> usize {
+        0
+    }
+
+    pub(crate) fn prepare(_coefficients: &[u16], _out: &mut [u64]) {}
+
+    pub(crate) fn muladd_rows(
+        _dsts: &mut [&mut [u8]],
+        _sources: &[&[u8]],
+        _rows: Rows<'_>,
+        _body: usize,
+        _scratch: &mut Vec<u8>,
+    ) {
     }
 }
 

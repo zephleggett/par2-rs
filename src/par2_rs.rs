@@ -8,16 +8,8 @@
 //!
 //! - [`Par2ReedSolomon`] - Main encoder/decoder with matrix operations
 
-#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-use crate::galois::gf_muladd;
-use crate::galois::{self, gf_pow};
-#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+use crate::galois::{self, gf_muladd, gf_pow};
 use rayon::prelude::*;
-
-#[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
-mod legacy;
-#[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
-pub(crate) use legacy::{ReconstructionTransform, StreamingEncoder};
 
 /// Generate PAR2 constants - powers of 2 with special exponents
 /// PAR2 spec: "the first constant is the first power of two that has order 65535"
@@ -45,13 +37,11 @@ fn generate_par2_constants(count: usize) -> Vec<u16> {
 /// Row `r` reconstructs missing block `r`; column `j` is the coefficient of
 /// source `j`, where sources are the present data blocks followed by the
 /// recovery blocks in use. See [`Par2ReedSolomon::compute_decode_matrix`].
-#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 pub(crate) struct DecodeMatrix {
     cols: usize,
     coeffs: Vec<u16>,
 }
 
-#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 impl DecodeMatrix {
     /// Coefficients of `count` consecutive sources starting at column `first`,
     /// row-major: the layout `encoder::muladd_matrix` takes.
@@ -66,7 +56,6 @@ impl DecodeMatrix {
 
 /// PAR2 Reed-Solomon decoder
 pub struct Par2ReedSolomon {
-    data_blocks: usize,
     constants: Vec<u16>,
 }
 
@@ -84,14 +73,10 @@ impl Par2ReedSolomon {
             );
         }
 
-        Self {
-            data_blocks,
-            constants,
-        }
+        Self { constants }
     }
 
     /// PAR2 base constant of every data block (the Vandermonde row generators).
-    #[cfg(any(test, all(target_arch = "aarch64", target_endian = "little")))]
     pub(crate) fn constants(&self) -> &[u16] {
         &self.constants
     }
@@ -103,36 +88,34 @@ impl Par2ReedSolomon {
     /// present data blocks (both over the chosen recovery exponents), the
     /// missing data is `A⁻¹ · (R ⊕ V·D)`. Multiplying that out once gives
     /// `[A⁻¹V | A⁻¹]`: one coefficient per (missing block, source block), where
-    /// the sources are the present data blocks followed by the recovery blocks.
+    /// the sources are the present data blocks followed by the recovery blocks
+    /// with the first `m` of `recovery_exponents`.
     /// Reconstruction then needs no elimination phase at all: every missing
     /// block is a single multi-source multiply-accumulate.
     ///
     /// The inversion and the product use the SIMD row kernels and the thread
     /// pool, so the setup stays negligible even with thousands of missing blocks.
-    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     pub(crate) fn compute_decode_matrix(
         &self,
         missing_indices: &[usize],
         present_data_indices: &[usize],
-        present_recovery_indices: &[usize],
         recovery_exponents: &[u32],
     ) -> Result<DecodeMatrix, String> {
         let m = missing_indices.len();
         if m == 0 {
             return Err("No missing blocks to reconstruct".into());
         }
-        if present_recovery_indices.len() < m {
+        if recovery_exponents.len() < m {
             return Err(format!(
                 "Need {} recovery blocks, have {}",
                 m,
-                present_recovery_indices.len()
+                recovery_exponents.len()
             ));
         }
         let n = present_data_indices.len();
-        let exponents: Vec<usize> = present_recovery_indices
+        let exponents: Vec<usize> = recovery_exponents[..m]
             .iter()
-            .take(m)
-            .map(|&rec_idx| recovery_exponents[rec_idx - self.data_blocks] as usize)
+            .map(|&e| e as usize)
             .collect();
 
         // Gauss-Jordan on [A | I]; each row is 2m symbols.
@@ -211,14 +194,12 @@ mod tests {
 
     /// Deterministic pseudo-random little-endian symbols.
     fn symbols(count: usize, seed: u32) -> Vec<u16> {
-        let mut x = seed.wrapping_mul(2_654_435_761) | 1;
-        (0..count)
-            .map(|_| {
-                x ^= x << 13;
-                x ^= x >> 17;
-                x ^= x << 5;
-                (x >> 8) as u16
-            })
+        let bytes = crate::test_util::pseudo_random_bytes(2 * count, seed);
+        bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&pair| u16::from_ne_bytes(pair))
             .collect()
     }
 
