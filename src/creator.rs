@@ -313,10 +313,13 @@ fn streaming_pass(
     let (read_tx, read_rx) = mpsc::sync_channel::<Result<Batch>>(1);
     let (hash_tx, hash_rx) = mpsc::sync_channel::<Result<Batch>>(1);
 
-    // The reader and the file-MD5 thread run alongside the pool. The MD5 chain
-    // paces the whole pass, so the pool leaves two cores free for them rather
-    // than competing with the one thread that cannot be parallelised.
-    let workers = crate::repair::get_effective_cpus().saturating_sub(2).max(1);
+    // The reader and the file-MD5 thread run alongside the pool. On machines
+    // with many cores the MD5 chain paces the whole pass, so the pool leaves two
+    // cores free for them rather than competing with the one thread that cannot
+    // be parallelised. With few cores the Reed-Solomon work dominates instead
+    // and those two threads are mostly idle, so the pool keeps (nearly) all cores.
+    let cpus = crate::repair::get_effective_cpus();
+    let workers = cpus.saturating_sub(2).max((cpus * 3).div_ceil(4)).max(1);
     // If a dedicated pool cannot be started the global one still works.
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(workers)
