@@ -50,6 +50,7 @@
 //! Based on the [PAR 2.0 specification](https://parchive.sourceforge.net/docs/specifications/parity-volume-spec/article-spec.html).
 
 mod creator;
+mod encoder;
 pub mod galois;
 pub mod hash;
 mod info;

@@ -15,7 +15,7 @@ cd par2-rs
 cargo build --release
 ```
 
-Requires Rust 1.80.0 or later.
+Requires Rust 1.87.0 or later.
 
 ## Usage
 
@@ -89,7 +89,15 @@ repairer.repair_with_progress(true, false, Some(progress))?;
 
 ## Performance
 
-On ARM64 (Apple Silicon), repair performance is comparable to or faster than par2cmdline-turbo. x86 SIMD implementations (PCLMUL, AVX2, SSSE3) pass correctness tests but have not been benchmarked on physical hardware.
+Apple M1 Pro, 1 GiB of random data, 10% redundancy, 100 MiB damaged:
+
+| | par2-rs | par2cmdline-turbo |
+|---|---|---|
+| Create | 1.8 s | 2.6 s |
+| Verify | 0.10 s | 2.0 s |
+| Repair | 1.8 s | 7.9 s |
+
+x86 SIMD implementations (PCLMUL, AVX2, SSSE3) pass correctness tests but have not been benchmarked on physical hardware.
 
 ## Platform Support
 
@@ -107,8 +115,8 @@ The library automatically selects the best available SIMD implementation at runt
 
 | Strategy | Description |
 |----------|-------------|
-| NEON + PMULL | Polynomial multiplication with Karatsuba algorithm and Barrett reduction. Primary path on AArch64. |
-| NEON table | Nibble-based shuffle table lookup. Fallback if PMULL unavailable. |
+| NEON + PMULL | Karatsuba polynomial multiplication with one reduction per eight sources. Used for encoding and repair. |
+| NEON table | Nibble-based table lookup. Used when there is a single source. |
 
 ### x86-64
 
