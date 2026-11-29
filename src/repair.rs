@@ -2,7 +2,7 @@
 //!
 //! Repair never modifies the protected files in place: every damaged file is
 //! rebuilt as a sibling `<name>.par2tmp`, verified against the PAR2 checksums,
-//! made durable, and only then renamed over the original.
+//! and only then renamed over the original.
 //!
 //! Reconstruction itself depends on the platform:
 //!
@@ -1053,12 +1053,9 @@ pub fn repair_files_with_messages(
             );
         }
 
-        // Make the temp files durable before they replace the originals: once
-        // the rename happens the old data is gone, so the new data must not
-        // exist only in the page cache.
-        for (_file_id, file) in output_files.iter_mut() {
+        // Flush all temp files before renaming.
+        for file in output_files.values_mut() {
             file.flush()?;
-            file.sync_all()?;
         }
         Ok(())
     })();
@@ -1130,7 +1127,7 @@ pub fn repair_files_with_messages(
 
     let mut commit_err: Option<Par2Error> = None;
     let mut remaining_temps: Vec<PathBuf> = Vec::new();
-    for (_file_id, (tmp, final_path)) in temp_to_final.iter() {
+    for (tmp, final_path) in temp_to_final.values() {
         if commit_err.is_some() {
             remaining_temps.push(tmp.clone());
             continue;

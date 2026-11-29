@@ -269,8 +269,7 @@ impl Par2Repairer {
         );
 
         // Step 4: Repair if needed and requested
-        let repair_succeeded;
-        if !verification_result.all_verified && do_repair {
+        let repair_succeeded = if !verification_result.all_verified && do_repair {
             if cancelled() {
                 return Err(Par2Error::Cancelled);
             }
@@ -328,14 +327,14 @@ impl Par2Repairer {
             if let Some(ref msg_cb) = message_callback {
                 msg_cb(MessageLevel::Info, "Repair successful - all files verified");
             }
-            repair_succeeded = true;
+            true
         } else if !verification_result.all_verified {
             return Err(Par2Error::RepairFailed(
                 "Files are damaged and repair was not requested".to_string(),
             ));
         } else {
-            repair_succeeded = false;
-        }
+            false
+        };
 
         // A cancellation requested before purge skips purge and returns Cancelled.
         // This is safe: verification/repair already completed and committed.
