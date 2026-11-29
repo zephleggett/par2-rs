@@ -1,30 +1,91 @@
-//! Fused hash functions for PAR2 verification
+//! Hash functions for PAR2 creation and verification
 //!
-//! This module provides fused MD5+CRC32 computation by leveraging
-//! existing highly-optimized crates:
-//! - md-5 crate: x86 assembly optimizations (via "asm" feature)
-//! - crc32fast: PCLMULQDQ for CRC32 on x86-64, NEON on ARM64
+//! PAR2 needs three kinds of checksums, each with a different performance
+//! profile, and this module provides a dedicated path for each:
 //!
-//! The fused single-pass implementation provides:
-//! 1. Single memory read for both hashes (instead of two sequential reads)
-//! 2. Better cache locality (both hashers process same chunks)
-//! 3. Cleaner API and more maintainable code
-//! 4. Automatic SIMD optimizations from underlying libraries
-//!
-//! Benchmarks show marginal speedup (~0.3%) vs sequential MD5 then CRC32
-//! because both approaches are memory-bandwidth bound on modern CPUs (~556 MiB/s)
+//! - **Whole-file MD5** is one long dependency chain that cannot be
+//!   parallelised. [`Md5`] is a from-scratch implementation whose round
+//!   functions keep that chain as short as the algorithm allows.
+//! - **Per-block MD5** covers thousands of equal-length blocks. A single MD5
+//!   chain uses only a fraction of a modern core, so [`block_checksums`]
+//!   advances several blocks in lockstep on one core ("multi-buffer" hashing)
+//!   in addition to spreading groups of blocks across cores.
+//! - **Per-block CRC32** uses `crc32fast` (PCLMULQDQ / ARMv8 CRC). It is fused
+//!   into the MD5 pass window by window so each byte is pulled into L1 once.
 
-mod md5_crc32_fused;
+mod md5_mb;
 
-pub use md5_crc32_fused::compute_md5_crc32;
+pub use md5_mb::Md5;
+pub(crate) use md5_mb::{md5, md5_with_prefix};
+
+use md5_mb::{LaneHasher, LANES};
+
+/// Bytes of each lane hashed per pass; `LANES` windows fit in L1 together.
+const WINDOW: usize = 16 * 1024;
+
+/// Compute MD5 and CRC32 of `data` in a single pass.
+///
+/// The data is walked once in cache-sized windows; each window is run through
+/// CRC32 and then MD5 while it is still in L1.
+pub fn compute_md5_crc32(data: &[u8]) -> ([u8; 16], u32) {
+    let mut md5_hasher = Md5::new();
+    let mut crc_hasher = crc32fast::Hasher::new();
+    for chunk in data.chunks(WINDOW) {
+        crc_hasher.update(chunk);
+        md5_hasher.update(chunk);
+    }
+    (md5_hasher.finalize(), crc_hasher.finalize())
+}
 
 /// Compute MD5 hash only (for when CRC is already verified)
 pub fn compute_md5(data: &[u8]) -> [u8; 16] {
-    use md5::{Digest, Md5};
-    let mut hasher = Md5::new();
-    hasher.update(data);
-    hasher.finalize().into()
+    md5(data)
 }
+
+/// MD5 and CRC32 of each `block_len`-byte block of `data`, in order.
+///
+/// `data.len()` must be a multiple of `block_len`. Blocks are processed
+/// [`LANES`] at a time with their MD5 chains interleaved; this runs on the
+/// calling thread, so callers parallelise by splitting `data` into groups.
+pub(crate) fn block_checksums(data: &[u8], block_len: usize, out: &mut Vec<([u8; 16], u32)>) {
+    assert!(block_len > 0 && data.len().is_multiple_of(block_len));
+    let whole = block_len & !63;
+
+    let mut groups = data.chunks_exact(block_len * LANES);
+    for group in &mut groups {
+        let lanes: [&[u8]; LANES] =
+            core::array::from_fn(|l| &group[l * block_len..(l + 1) * block_len]);
+        let mut md5_hasher = LaneHasher::<LANES>::new();
+        let mut crc_hashers: [crc32fast::Hasher; LANES] =
+            core::array::from_fn(|_| crc32fast::Hasher::new());
+
+        let mut offset = 0;
+        while offset < whole {
+            let end = (offset + WINDOW).min(whole);
+            for (crc, lane) in crc_hashers.iter_mut().zip(lanes) {
+                crc.update(&lane[offset..end]);
+            }
+            md5_hasher.update(lanes.map(|lane| &lane[offset..end]));
+            offset = end;
+        }
+        for (crc, lane) in crc_hashers.iter_mut().zip(lanes) {
+            crc.update(&lane[whole..]);
+        }
+        let digests = md5_hasher.finish(lanes.map(|lane| &lane[whole..]));
+        out.extend(
+            digests
+                .into_iter()
+                .zip(crc_hashers)
+                .map(|(digest, crc)| (digest, crc.finalize())),
+        );
+    }
+    for block in groups.remainder().chunks_exact(block_len) {
+        out.push(compute_md5_crc32(block));
+    }
+}
+
+/// Number of blocks [`block_checksums`] hashes in lockstep.
+pub(crate) const BLOCK_GROUP: usize = LANES;
 
 #[cfg(test)]
 mod tests {
@@ -150,5 +211,27 @@ mod tests {
 
         assert_eq!(md5, expected_md5);
         assert_eq!(crc32, expected_crc);
+    }
+
+    #[test]
+    fn test_block_checksums_match_single_block_hashing() {
+        for block_len in [4usize, 64, 100, 2048, 16 * 1024, 16 * 1024 + 4, 50_000] {
+            for blocks in [1usize, 2, 3, 4, 5, 7, 8, 9] {
+                let data: Vec<u8> = (0..block_len * blocks)
+                    .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+                    .collect();
+                let mut got = Vec::new();
+                block_checksums(&data, block_len, &mut got);
+                let expected: Vec<([u8; 16], u32)> = data
+                    .chunks_exact(block_len)
+                    .map(|b| {
+                        use md5::{Digest, Md5};
+                        let md5: [u8; 16] = Md5::digest(b).into();
+                        (md5, crc32fast::hash(b))
+                    })
+                    .collect();
+                assert_eq!(got, expected, "block_len {block_len} blocks {blocks}");
+            }
+        }
     }
 }

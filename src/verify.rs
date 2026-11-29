@@ -64,24 +64,6 @@ pub struct VerificationResult {
     pub block_damages: HashMap<FileHash, BlockDamage>, // Block-level damage details
 }
 
-/// Verify files against PAR2 data
-#[allow(dead_code)]
-pub fn verify_files(
-    par2_data: &Par2File,
-    extra_files: &[PathBuf],
-    base_path: &Path,
-    progress_callback: Option<ProgressCallback>,
-) -> Result<VerificationResult> {
-    verify_files_with_messages(
-        par2_data,
-        extra_files,
-        base_path,
-        progress_callback,
-        None,
-        None,
-    )
-}
-
 /// Verify files against PAR2 data with message callback
 #[allow(clippy::too_many_arguments)]
 pub fn verify_files_with_messages(
@@ -110,6 +92,9 @@ pub fn verify_files_with_messages(
     // Use Arc<Mutex> for thread-safe collections
     let verified_files = Arc::new(Mutex::new(HashMap::new()));
     let damaged_files = Arc::new(Mutex::new(Vec::new()));
+    // Damaged block indices found while checking a file by name, keyed by file.
+    // Kept so block-level damage analysis does not have to read the file again.
+    let known_damage: Mutex<HashMap<FileHash, Vec<usize>>> = Mutex::new(HashMap::new());
 
     let mut renamed_files = Vec::new();
 
@@ -143,7 +128,7 @@ pub fn verify_files_with_messages(
                 }
             };
 
-            match verify_file_smart(
+            match verify_file_detailed(
                 &expected_path,
                 file_info,
                 slice_checksums,
@@ -151,7 +136,7 @@ pub fn verify_files_with_messages(
                 Some(&intra_progress),
                 cancel,
             ) {
-                Ok(true) => {
+                Ok((true, _)) => {
                     tracing::debug!(
                         path = %expected_path.display(),
                         length = file_info.length,
@@ -162,7 +147,10 @@ pub fn verify_files_with_messages(
                         files.insert(**file_id, expected_path);
                     }
                 }
-                Ok(false) => {
+                Ok((false, damaged_blocks)) => {
+                    if let (Some(blocks), Ok(mut known)) = (damaged_blocks, known_damage.lock()) {
+                        known.insert(**file_id, blocks);
+                    }
                     tracing::warn!(path = %expected_path.display(), "File damaged");
                     if let Some(ref msg_cb) = message_callback {
                         msg_cb(
@@ -396,6 +384,9 @@ pub fn verify_files_with_messages(
 
     // Fourth pass: For damaged files, perform block-level verification if IFSC data available
     let mut block_damages = HashMap::new();
+    let mut known_damage = known_damage
+        .into_inner()
+        .map_err(|_| Par2Error::RepairFailed("Mutex poisoned: known_damage".to_string()))?;
 
     for file_id in &damaged_files {
         // Check if IFSC data exists for this file
@@ -412,15 +403,26 @@ pub fn verify_files_with_messages(
                 });
 
                 if let Some(path) = file_path {
-                    // Perform block-level verification (no progress callback needed here)
-                    match verify_file_blocks(
-                        &path,
-                        file_info,
-                        slice_checksums,
-                        par2_data.block_size,
-                        None,
-                        cancel,
-                    ) {
+                    // Reuse the block-level result from the first pass when this
+                    // exact file was already checked there; otherwise read it now
+                    // (no progress callback needed here).
+                    let already_known = if path == base_path.join(&file_info.name) {
+                        known_damage.remove(file_id)
+                    } else {
+                        None
+                    };
+                    let block_result = match already_known {
+                        Some(blocks) => Ok(blocks),
+                        None => verify_file_blocks(
+                            &path,
+                            file_info,
+                            slice_checksums,
+                            par2_data.block_size,
+                            None,
+                            cancel,
+                        ),
+                    };
+                    match block_result {
                         Ok(damaged_block_indices) => {
                             let total_blocks = slice_checksums.len();
 
@@ -539,12 +541,48 @@ pub(crate) fn verify_reconstructed_file(
 }
 
 /// Progress callback for intra-file progress reporting
-type ByteProgressCallback<'a> = Option<&'a dyn Fn(u64)>;
+type ByteProgressCallback<'a> = Option<&'a (dyn Fn(u64) + Sync)>;
+
+/// Read into `buf` at `offset` until it is full or the file ends, without
+/// touching any shared file cursor. Returns the number of bytes read.
+pub(crate) fn read_full_at(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+    let mut done = 0usize;
+    while done < buf.len() {
+        let position = offset + done as u64;
+
+        #[cfg(unix)]
+        let read = std::os::unix::fs::FileExt::read_at(file, &mut buf[done..], position);
+        #[cfg(windows)]
+        let read = std::os::windows::fs::FileExt::seek_read(file, &mut buf[done..], position);
+        #[cfg(not(any(unix, windows)))]
+        let read = {
+            // No positioned read: serialize seek + read on the shared cursor.
+            static CURSOR: Mutex<()> = Mutex::new(());
+            let _guard = CURSOR.lock().unwrap_or_else(|e| e.into_inner());
+            let mut handle = file;
+            handle
+                .seek(SeekFrom::Start(position))
+                .and_then(|_| handle.read(&mut buf[done..]))
+        };
+
+        match read {
+            Ok(0) => break,
+            Ok(n) => done += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(done)
+}
 
 /// Verify individual blocks of a file using IFSC checksums
 /// Returns: Vec of damaged block indices (empty = all blocks are good)
 ///
-/// Uses chunked reading to handle large files efficiently without loading entire file into memory
+/// The file is cut into small groups of blocks. Each worker reads its group
+/// with a positioned read into a buffer it keeps for the whole job, then
+/// checksums the group with the MD5 chains of its blocks interleaved (see
+/// [`crate::hash`]). There is no serial read phase and no per-batch allocation;
+/// memory use is one group per worker regardless of file size.
 fn verify_file_blocks(
     path: &Path,
     file_info: &FileInfo,
@@ -553,104 +591,77 @@ fn verify_file_blocks(
     byte_progress: ByteProgressCallback<'_>,
     cancel: Option<&AtomicBool>,
 ) -> Result<Vec<usize>> {
-    use rayon::prelude::*;
-    use std::io::{BufReader, Read, Seek};
+    use crate::hash::{block_checksums, BLOCK_GROUP};
 
-    // Process blocks in batches for memory efficiency
-    // Cap batch memory at 64MB regardless of block size
-    const MAX_BATCH_MEMORY: usize = 64 * 1024 * 1024; // 64MB hard cap
-    let block_size_usize = block_size as usize;
-    let blocks_per_batch = (MAX_BATCH_MEMORY / block_size_usize).clamp(1, 64);
+    let block_len = block_size as usize;
     let num_blocks = slice_checksums.len();
-
-    let mut file = BufReader::with_capacity(1024 * 1024, File::open(path)?);
-    let mut all_damaged = Vec::new();
-    let mut bytes_since_cancel_check = 0u64;
-
-    // Process in batches
-    for batch_start in (0..num_blocks).step_by(blocks_per_batch) {
-        // Abort promptly on cancellation, roughly every CANCEL_CHECK_BYTES.
-        if bytes_since_cancel_check >= CANCEL_CHECK_BYTES && is_cancelled(cancel) {
-            return Err(Par2Error::Cancelled);
-        }
-        let batch_end = (batch_start + blocks_per_batch).min(num_blocks);
-        let batch_size = batch_end - batch_start;
-
-        // Read batch of blocks sequentially
-        file.seek(SeekFrom::Start(batch_start as u64 * block_size))?;
-        let bytes_to_read = batch_size * block_size_usize;
-        let mut batch_data = vec![0u8; bytes_to_read];
-        let mut bytes_read = 0usize;
-        while bytes_read < bytes_to_read {
-            let read_now = file.read(&mut batch_data[bytes_read..])?;
-            if read_now == 0 {
-                break;
-            }
-            bytes_read += read_now;
-        }
-
-        // Pad last block if needed
-        if bytes_read < bytes_to_read {
-            batch_data[bytes_read..].fill(0);
-        }
-
-        // Report progress after reading this batch
-        if let Some(cb) = byte_progress {
-            cb(bytes_read as u64);
-        }
-        bytes_since_cancel_check += bytes_read as u64;
-        if bytes_since_cancel_check >= CANCEL_CHECK_BYTES {
-            bytes_since_cancel_check = 0;
-            if is_cancelled(cancel) {
-                return Err(Par2Error::Cancelled);
-            }
-        }
-
-        // Verify blocks in this batch in parallel
-        let batch_damaged: Vec<usize> = (0..batch_size)
-            .into_par_iter()
-            .filter_map(|local_idx| {
-                let block_idx = batch_start + local_idx;
-                let block_offset = local_idx * block_size_usize;
-                let block_end = block_offset + block_size_usize;
-
-                let block_data = &batch_data[block_offset..block_end];
-                let expected = &slice_checksums[block_idx];
-
-                // Fast path: Check CRC32 first (significantly cheaper than MD5)
-                let block_crc32 = crc32fast::hash(block_data);
-
-                // Early rejection if CRC doesn't match - skip expensive MD5
-                if block_crc32 != expected.crc32 {
-                    tracing::debug!(
-                        file = %file_info.name,
-                        block = block_idx,
-                        "Block damaged (CRC mismatch)"
-                    );
-                    return Some(block_idx);
-                }
-
-                // CRC matches - verify with MD5 to confirm
-                let block_md5 = crate::hash::compute_md5(block_data);
-
-                // Check if damaged
-                if block_md5 != expected.md5 {
-                    tracing::debug!(
-                        file = %file_info.name,
-                        block = block_idx,
-                        "Block damaged"
-                    );
-                    Some(block_idx)
-                } else {
-                    None
-                }
-            })
-            .collect();
-
-        all_damaged.extend(batch_damaged);
+    if num_blocks == 0 || block_len == 0 {
+        return Ok(Vec::new());
     }
 
-    Ok(all_damaged)
+    let file = File::open(path)?;
+    let groups = num_blocks.div_ceil(BLOCK_GROUP);
+
+    let damaged: Vec<Vec<usize>> = (0..groups)
+        .into_par_iter()
+        .map_init(
+            || (Vec::<u8>::new(), Vec::with_capacity(BLOCK_GROUP)),
+            |(buffer, sums), group| -> Result<Vec<usize>> {
+                // Each group is at most a few blocks, so this is a prompt abort point.
+                if is_cancelled(cancel) {
+                    return Err(Par2Error::Cancelled);
+                }
+
+                let first = group * BLOCK_GROUP;
+                let count = BLOCK_GROUP.min(num_blocks - first);
+
+                // Sizes come from an untrusted PAR2 file: fail cleanly instead of
+                // overflowing or aborting on an absurd block size.
+                let too_large =
+                    || Par2Error::InvalidFormat("Block size too large to verify".to_string());
+                let group_len = count.checked_mul(block_len).ok_or_else(too_large)?;
+                let offset = (first as u64)
+                    .checked_mul(block_size)
+                    .ok_or_else(too_large)?;
+                buffer.clear();
+                buffer
+                    .try_reserve_exact(group_len)
+                    .map_err(|_| too_large())?;
+                buffer.resize(group_len, 0);
+
+                // Only the file's logical length is data; anything past it (a short
+                // last block, or junk appended to an over-long file) is zero padding.
+                let wanted = file_info
+                    .length
+                    .saturating_sub(offset)
+                    .min(group_len as u64) as usize;
+                let read = read_full_at(&file, &mut buffer[..wanted], offset)?;
+                buffer[read..].fill(0);
+                if let Some(cb) = byte_progress {
+                    cb(read as u64);
+                }
+
+                sums.clear();
+                block_checksums(buffer, block_len, sums);
+
+                let mut bad = Vec::new();
+                for (i, (md5, crc32)) in sums.iter().enumerate() {
+                    let expected = &slice_checksums[first + i];
+                    if *crc32 != expected.crc32 || *md5 != expected.md5 {
+                        tracing::debug!(
+                            file = %file_info.name,
+                            block = first + i,
+                            "Block damaged"
+                        );
+                        bad.push(first + i);
+                    }
+                }
+                Ok(bad)
+            },
+        )
+        .collect::<Result<Vec<_>>>()?;
+
+    Ok(damaged.into_iter().flatten().collect())
 }
 
 /// Smart file verification: Use IFSC block-level checksums when available to avoid expensive full-file MD5
@@ -667,6 +678,28 @@ fn verify_file_smart(
     byte_progress: ByteProgressCallback<'_>,
     cancel: Option<&AtomicBool>,
 ) -> Result<bool> {
+    verify_file_detailed(
+        path,
+        file_info,
+        slice_checksums,
+        block_size,
+        byte_progress,
+        cancel,
+    )
+    .map(|(ok, _)| ok)
+}
+
+/// [`verify_file_smart`] that also returns the damaged block indices when the
+/// check was done at block level, so callers never have to re-read the file
+/// just to learn *which* blocks failed.
+fn verify_file_detailed(
+    path: &Path,
+    file_info: &FileInfo,
+    slice_checksums: Option<&[crate::parser::SliceChecksum]>,
+    block_size: u64,
+    byte_progress: ByteProgressCallback<'_>,
+    cancel: Option<&AtomicBool>,
+) -> Result<(bool, Option<Vec<usize>>)> {
     let mut file = File::open(path)?;
     let metadata = file.metadata()?;
 
@@ -683,6 +716,21 @@ fn verify_file_smart(
 
     // OPTIMIZATION: If we have IFSC block-level checksums, use them instead of full-file MD5!
     // This is much faster: single pass verifying blocks vs two passes (16K + full MD5)
+    // Block checksums are only usable if they cover the whole file; a list of
+    // the wrong length (corrupt or hostile PAR2 data) would leave bytes unchecked.
+    let slice_checksums = slice_checksums.filter(|checksums| {
+        let usable =
+            block_size > 0 && checksums.len() as u64 == file_info.length.div_ceil(block_size);
+        if !usable {
+            tracing::warn!(
+                file = %path.display(),
+                checksums = checksums.len(),
+                "Block checksum list does not match the file's block count; using full-file MD5"
+            );
+        }
+        usable
+    });
+
     if let Some(checksums) = slice_checksums {
         tracing::trace!(
             file = %path.display(),
@@ -700,7 +748,7 @@ fn verify_file_smart(
         )?;
 
         // If all blocks verified successfully, file is good!
-        return Ok(damaged_blocks.is_empty());
+        return Ok((damaged_blocks.is_empty(), Some(damaged_blocks)));
     }
 
     // No IFSC data available: fall back to traditional full-file MD5 verification
@@ -715,7 +763,7 @@ fn verify_file_smart(
         if let Some(cb) = byte_progress {
             cb(file_info.length);
         }
-        return result;
+        return result.map(|ok| (ok, None));
     }
 
     // Abort before starting an expensive full-file MD5 pass if cancelled.
@@ -734,27 +782,25 @@ fn verify_file_smart(
         if let Some(cb) = byte_progress {
             cb(file_info.length - 16384);
         }
-        return Ok(false); // File is damaged
+        return Ok((false, None)); // File is damaged
     }
 
     // 16K hash matches, now verify full file hash
     file.seek(SeekFrom::Start(0))?;
 
     verify_full_hash_with_progress(&mut file, &file_info.hash, byte_progress, cancel)
+        .map(|ok| (ok, None))
 }
 
 /// Verify first 16KB of file
 fn verify_16k_hash(file: &mut File, expected_hash: &FileHash) -> Result<bool> {
-    use md5::{Digest, Md5};
-
-    file.seek(SeekFrom::Start(0))?;
-
-    let mut hasher = Md5::new();
+    let mut hasher = crate::hash::Md5::new();
     let mut buffer = vec![0u8; 16384];
-    let bytes_read = file.read(&mut buffer)?;
+    // A single `read` may return short; fill the buffer or reach end of file.
+    let bytes_read = read_full_at(file, &mut buffer, 0)?;
 
     hasher.update(&buffer[..bytes_read]);
-    let hash: [u8; 16] = hasher.finalize().into();
+    let hash: [u8; 16] = hasher.finalize();
 
     Ok(hash == *expected_hash)
 }
@@ -771,11 +817,9 @@ fn verify_full_hash_with_progress(
     byte_progress: ByteProgressCallback<'_>,
     cancel: Option<&AtomicBool>,
 ) -> Result<bool> {
-    use md5::{Digest, Md5};
-
     file.seek(SeekFrom::Start(0))?;
 
-    let mut hasher = Md5::new();
+    let mut hasher = crate::hash::Md5::new();
     let mut buffer = vec![0u8; 65536]; // 64KB buffer
     let mut bytes_since_report = 0u64;
     let mut bytes_since_cancel_check = 0u64;
@@ -814,6 +858,6 @@ fn verify_full_hash_with_progress(
         }
     }
 
-    let hash: [u8; 16] = hasher.finalize().into();
+    let hash: [u8; 16] = hasher.finalize();
     Ok(hash == *expected_hash)
 }

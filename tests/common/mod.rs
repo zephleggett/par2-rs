@@ -171,7 +171,7 @@ pub fn create_par2_without_ifsc(data_file: &Path, output_path: &Path) -> std::io
         |output: &mut File, packet_type: &[u8; 16], body: &[u8]| -> std::io::Result<()> {
             // Pad body to 4-byte alignment
             let mut aligned_body = body.to_vec();
-            while aligned_body.len() % 4 != 0 {
+            while !aligned_body.len().is_multiple_of(4) {
                 aligned_body.push(0);
             }
 

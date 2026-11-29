@@ -89,13 +89,13 @@ jobs:
         run: cargo clippy --all-targets --all-features -- -D warnings
 
   msrv:
-    name: MSRV (1.80.0)
+    name: MSRV (1.87.0)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Rust 1.80.0
-        uses: dtolnay/rust-toolchain@1.80.0
+      - name: Install Rust 1.87.0
+        uses: dtolnay/rust-toolchain@1.87.0
 
       - name: Cache cargo artifacts
         uses: Swatinem/rust-cache@v2

@@ -350,6 +350,17 @@ impl Par2File {
                 }
                 PacketType::FileDescription => {
                     if let Some(file_info) = parse_file_desc_from_body(&packet_body) {
+                        // The name comes from an untrusted file and is later joined
+                        // onto the PAR2 directory to read, rename and replace files.
+                        // A set naming a path outside that directory is refused
+                        // outright: dropping just that file would silently change
+                        // the block numbering of every file after it.
+                        if !is_contained_relative_path(&file_info.name) {
+                            return Err(Par2Error::InvalidFormat(format!(
+                                "File name is not a plain relative path: {:?}",
+                                file_info.name
+                            )));
+                        }
                         // FileDescription packets are repeated many times across a
                         // par2 set (within a file and across volumes) for
                         // redundancy. Record each file_id ONCE — otherwise
@@ -393,7 +404,7 @@ impl Par2File {
                 "Invalid PAR2 file: block size missing or zero".to_string(),
             ));
         }
-        if block_size % 4 != 0 {
+        if !block_size.is_multiple_of(4) {
             return Err(Par2Error::InvalidFormat(
                 "Invalid PAR2 file: block size must be multiple of 4".to_string(),
             ));
@@ -675,6 +686,17 @@ fn complete_main_packet(mut packet: MainPacket, body: &[u8]) -> Option<MainPacke
     Some(packet)
 }
 
+/// Whether `name` is a non-empty relative path made only of ordinary
+/// components: no root, no drive prefix, no `.` or `..`.
+///
+/// Subdirectories are allowed (PAR2 sets may protect a directory tree); what
+/// is refused is anything `Path::join` could resolve outside the base directory.
+fn is_contained_relative_path(name: &str) -> bool {
+    use std::path::Component;
+    let mut components = Path::new(name).components().peekable();
+    components.peek().is_some() && components.all(|c| matches!(c, Component::Normal(_)))
+}
+
 /// Parse file description from in-memory body
 fn parse_file_desc_from_body(body: &[u8]) -> Option<FileInfo> {
     if body.len() < 56 {
@@ -761,7 +783,7 @@ fn parse_ifsc_from_body(body: &[u8]) -> Result<(FileHash, Vec<SliceChecksum>)> {
     let remaining = body.len() - 16;
     let slice_entry_size = 20; // md5 (16) + crc32 (4)
 
-    if remaining % slice_entry_size != 0 {
+    if !remaining.is_multiple_of(slice_entry_size) {
         // Not fatal; parse what we can
     }
 
@@ -800,7 +822,7 @@ fn parse_volume_file(
             "Invalid PAR2 volume: block size missing or zero".to_string(),
         ));
     }
-    if block_size % 4 != 0 || block_size % 2 != 0 {
+    if !block_size.is_multiple_of(4) || !block_size.is_multiple_of(2) {
         return Err(Par2Error::InvalidFormat(
             "Invalid PAR2 volume: block size not aligned".to_string(),
         ));
@@ -887,6 +909,26 @@ fn parse_volume_file(
 mod ordering_tests {
     use super::*;
     use crate::galois::{gf_mul, gf_pow};
+
+    #[test]
+    fn file_names_that_escape_the_base_directory_are_rejected() {
+        for ok in ["a.bin", "dir/a.bin", "dir/sub dir/a..b.bin", "..hidden"] {
+            assert!(is_contained_relative_path(ok), "{ok:?} should be accepted");
+        }
+        for bad in [
+            "",
+            "/etc/passwd",
+            "../a.bin",
+            "dir/../../a.bin",
+            "./a.bin",
+            "..",
+        ] {
+            assert!(
+                !is_contained_relative_path(bad),
+                "{bad:?} should be rejected"
+            );
+        }
+    }
 
     #[test]
     fn cmp_file_id_is_little_endian() {
@@ -985,7 +1027,11 @@ mod ordering_tests {
         let mut constants = Vec::with_capacity(blocks.len());
         let mut n: u32 = 1;
         while constants.len() < blocks.len() {
-            if n % 3 != 0 && n % 5 != 0 && n % 17 != 0 && n % 257 != 0 {
+            if !n.is_multiple_of(3)
+                && !n.is_multiple_of(5)
+                && !n.is_multiple_of(17)
+                && !n.is_multiple_of(257)
+            {
                 constants.push(gf_pow(2, n as usize));
             }
             n += 1;

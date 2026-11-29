@@ -74,7 +74,7 @@ pub fn compute_recovery_set_id(main_packet_body: &[u8]) -> FileHash {
 /// Pad data to 4-byte alignment with zeros
 fn pad_to_alignment(data: &[u8]) -> Vec<u8> {
     let mut padded = data.to_vec();
-    while padded.len() % 4 != 0 {
+    while !padded.len().is_multiple_of(4) {
         padded.push(0);
     }
     padded
@@ -249,18 +249,49 @@ pub fn write_recovery_slice_packet(
     recovery_set_id: &FileHash,
     recovery_block: &RecoveryBlock,
 ) -> Result<()> {
-    let mut body = Vec::new();
+    match &recovery_block.data {
+        Some(data) => write_recovery_slice(writer, recovery_set_id, recovery_block.exponent, data),
+        None => {
+            let data = recovery_block
+                .read_all()
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
+            write_recovery_slice(writer, recovery_set_id, recovery_block.exponent, &data)
+        }
+    }
+}
 
-    // Exponent
-    body.extend_from_slice(&recovery_block.exponent.to_le_bytes());
+/// Write a Recovery Slice packet straight from the recovery data.
+///
+/// Recovery data is by far the largest thing in a PAR2 set, so this hashes and
+/// writes it in place instead of assembling the packet body in a temporary.
+fn write_recovery_slice(
+    writer: &mut impl Write,
+    recovery_set_id: &FileHash,
+    exponent: u32,
+    data: &[u8],
+) -> Result<()> {
+    if !data.len().is_multiple_of(4) {
+        // Not a valid PAR2 block length; take the generic path that pads.
+        let mut body = Vec::with_capacity(4 + data.len());
+        body.extend_from_slice(&exponent.to_le_bytes());
+        body.extend_from_slice(data);
+        return write_packet(writer, &packet_types::RECV_SLICE, recovery_set_id, &body);
+    }
 
-    // Recovery data
-    let data = recovery_block
-        .read_all()
-        .map_err(|e| std::io::Error::other(e.to_string()))?;
-    body.extend_from_slice(&data);
+    // Layout: magic(8) length(8) hash(16) set id(16) type(16) exponent(4) data.
+    // The packet hash covers everything after itself.
+    let mut header = [0u8; 68];
+    header[0..8].copy_from_slice(&PAR2_MAGIC);
+    header[8..16].copy_from_slice(&(68u64 + data.len() as u64).to_le_bytes());
+    header[32..48].copy_from_slice(recovery_set_id);
+    header[48..64].copy_from_slice(&packet_types::RECV_SLICE);
+    header[64..68].copy_from_slice(&exponent.to_le_bytes());
+    let packet_hash = crate::hash::md5_with_prefix(&header[32..68], data);
+    header[16..32].copy_from_slice(&packet_hash);
 
-    write_packet(writer, &packet_types::RECV_SLICE, recovery_set_id, &body)
+    writer.write_all(&header)?;
+    writer.write_all(data)?;
+    Ok(())
 }
 
 #[cfg(test)]

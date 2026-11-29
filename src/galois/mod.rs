@@ -33,15 +33,12 @@ pub(crate) mod core;
 pub(crate) mod scalar;
 pub mod simd;
 
-// ARM SIMD implementations (restored)
-#[cfg(target_arch = "aarch64")]
-pub mod arm;
+// Safe NEON kernels with deferred reduction (the AArch64 hot path)
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+mod neon;
 
 // Region-based processing
 pub mod region;
-
-// Streaming reconstruction with cache optimization
-pub mod streaming;
 
 #[cfg(test)]
 mod tests;
@@ -63,15 +60,14 @@ use simd::get_registry;
 pub fn gf_mul_slice(scalar: u16, data: &mut [u16]) {
     init_tables(); // Ensure tables are initialized
 
-    // Use platform-specific optimized implementations
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    // SAFETY: NEON is a mandatory feature of every AArch64 target Rust's std supports.
     unsafe {
-        // Use PMULL-based implementation on ARM (fastest)
-        arm::gf_mul_slice_pmull_neon(scalar, data);
+        neon::mul_slice(scalar, bytemuck::cast_slice_mut(data));
     }
 
     // Use SIMD registry for other platforms
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
     {
         let registry = get_registry();
         if let Some(strategy) = registry.get_selected() {
@@ -93,12 +89,17 @@ pub fn gf_mul_slice(scalar: u16, data: &mut [u16]) {
 pub fn gf_muladd(dst: &mut [u16], src: &[u16], scalar: u16) {
     init_tables(); // Ensure tables are initialized
 
-    #[cfg(target_arch = "aarch64")]
-    unsafe {
-        arm::gf_muladd_pmull_neon(dst, src, scalar);
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    {
+        let len = dst.len().min(src.len());
+        muladd_multi_bytes(
+            bytemuck::cast_slice_mut(&mut dst[..len]),
+            &[bytemuck::cast_slice(&src[..len])],
+            &[scalar],
+        );
     }
 
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
     {
         let registry = get_registry();
         if let Some(strategy) = registry.get_selected() {
@@ -111,6 +112,39 @@ pub fn gf_muladd(dst: &mut [u16], src: &[u16], scalar: u16) {
     }
 }
 
+/// Matrix multiply-accumulate over raw little-endian symbol bytes:
+/// `dsts[r] ^= Σ coefficients[r·n + j] · sources[j]` with `n = sources.len()`.
+///
+/// This is the workhorse of both encoding and decoding on AArch64. The
+/// unreduced products of up to eight sources are XORed together before a single
+/// modular reduction (see [`neon`]), and the kernel reads symbols straight from
+/// file bytes, so callers need no `u8` <-> `u16` conversion pass. `scratch` is
+/// working memory the caller keeps between calls.
+///
+/// All slices must share one even length.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[inline]
+pub(crate) fn muladd_rows(
+    dsts: &mut [&mut [u8]],
+    sources: &[&[u8]],
+    coefficients: &[u16],
+    scratch: &mut Vec<u8>,
+) {
+    init_tables();
+    // SAFETY: NEON is a mandatory feature of every AArch64 target Rust's std supports.
+    unsafe {
+        neon::muladd_rows(dsts, sources, coefficients, scratch);
+    }
+}
+
+/// Multi-source multiply-accumulate over raw little-endian symbol bytes:
+/// `dst ^= Σ coefficients[j] · sources[j]`.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[inline]
+fn muladd_multi_bytes(dst: &mut [u8], sources: &[&[u8]], coefficients: &[u16]) {
+    muladd_rows(&mut [dst], sources, coefficients, &mut Vec::new());
+}
+
 /// Column-wise multiply-accumulate
 ///
 /// For each destination row i: dst[i] ^= source * coefficients[i]
@@ -118,13 +152,24 @@ pub fn gf_muladd(dst: &mut [u16], src: &[u16], scalar: u16) {
 pub fn gf_muladd_column(destinations: &mut [&mut [u16]], source: &[u16], coefficients: &[u16]) {
     init_tables();
 
-    #[cfg(target_arch = "aarch64")]
-    unsafe {
-        arm::gf_muladd_column_neon(destinations, source, coefficients);
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    {
+        let mut byte_destinations: Vec<&mut [u8]> = destinations
+            .iter_mut()
+            .map(|dst| bytemuck::cast_slice_mut::<u16, u8>(dst))
+            .collect();
+        // SAFETY: NEON is a mandatory feature of every AArch64 target Rust's std supports.
+        unsafe {
+            neon::muladd_column(
+                &mut byte_destinations,
+                bytemuck::cast_slice(source),
+                coefficients,
+            );
+        }
     }
 
     // On x86, use SIMD muladd for each destination row
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
     {
         let registry = get_registry();
         if let Some(strategy) = registry.get_selected() {
@@ -148,13 +193,15 @@ pub fn gf_muladd_column(destinations: &mut [&mut [u16]], source: &[u16], coeffic
 pub fn gf_muladd_multi(dst: &mut [u16], sources: &[&[u16]], coefficients: &[u16]) {
     init_tables();
 
-    #[cfg(target_arch = "aarch64")]
-    unsafe {
-        arm::gf_muladd_multi_pmull_neon(dst, sources, coefficients);
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    {
+        assert_eq!(sources.len(), coefficients.len());
+        let byte_sources: Vec<&[u8]> = sources.iter().map(|s| bytemuck::cast_slice(s)).collect();
+        muladd_multi_bytes(bytemuck::cast_slice_mut(dst), &byte_sources, coefficients);
     }
 
     // On x86, use SIMD muladd for each source
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
     {
         let registry = get_registry();
         if let Some(strategy) = registry.get_selected() {

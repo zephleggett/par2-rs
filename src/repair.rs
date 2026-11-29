@@ -1,18 +1,21 @@
 //! Parallel PAR2 file repair using Reed-Solomon reconstruction
 //!
-//! This module implements high-performance parallel repair by:
+//! Repair never modifies the protected files in place: every damaged file is
+//! rebuilt as a sibling `<name>.par2tmp`, verified against the PAR2 checksums,
+//! made durable, and only then renamed over the original.
 //!
-//! 1. **Streaming chunks**: Processing blocks in 64KB-512KB chunks to limit memory
-//! 2. **Precomputed transform**: Computing Gaussian elimination once, reusing for all chunks
-//! 3. **Adaptive parallelism**: Scaling parallel chunks based on CPU cores and available RAM
-//! 4. **Platform-optimized I/O**: Using `pread`/`read_at` on Unix for concurrent file access
+//! Reconstruction itself depends on the platform:
 //!
-//! # Performance Tuning
+//! - **AArch64**: a decode matrix (every available block -> every missing
+//!   block) is computed once, and whole blocks are pushed through the same
+//!   cache-tiled matrix engine the encoder uses ([`crate::encoder`]), reading
+//!   the next batch of source blocks while the current one is processed.
+//! - **Elsewhere**: the recorded Gaussian elimination is replayed chunk by
+//!   chunk, with chunk sizes chosen per SIMD level. `PAR2_MIN_CHUNK` (bytes)
+//!   raises the minimum chunk size.
 //!
-//! Environment variables for tuning (usually not needed):
-//! - `PAR2_PARALLELISM`: Multiplier for parallel chunk count (default: auto)
-//! - `PAR2_MAX_PARALLEL_CHUNKS`: Hard cap on parallel chunks
-//! - `PAR2_MIN_CHUNK`: Minimum chunk size in bytes (default: 64KB)
+//! Source blocks are read with positioned reads, so all workers share one set
+//! of file handles.
 //!
 //! # Related Modules
 //!
@@ -27,22 +30,14 @@ use crate::error::{Par2Error, Result};
 use crate::par2_rs::Par2ReedSolomon;
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
-#[cfg(not(unix))]
-use std::io::Read;
 use std::io::{Seek, SeekFrom, Write};
-#[cfg(unix)]
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-// Thread-local file handle cache for Windows
-// Each rayon worker thread gets its own cache to avoid contention
-#[cfg(not(unix))]
-use std::cell::RefCell;
-
-use std::cell::UnsafeCell;
-
+use rayon::prelude::*;
 use std::sync::Once;
 
 static RAYON_INIT: Once = Once::new();
@@ -109,6 +104,50 @@ fn copy_original_into_temp(
     Ok(())
 }
 
+/// Create `<final>.par2tmp` holding the original's bytes, sized to `target_len`.
+///
+/// The copy is delegated to [`std::fs::copy`], which uses the platform's
+/// in-kernel fast path: an O(1) copy-on-write clone on APFS, `copy_file_range`
+/// (reflink where supported) on Linux, `CopyFileEx` on Windows. Reconstruction
+/// only rewrites the damaged blocks, so on a cloning filesystem the bulk of a
+/// large file is never physically copied. If that is not possible the bytes are
+/// copied by hand as before.
+///
+/// The temp path is recorded in `created` before anything is written so every
+/// failure path cleans it up. Returns the temp path and a read+write handle.
+fn seed_temp_from_original(
+    final_path: &Path,
+    target_len: u64,
+    created: &mut Vec<PathBuf>,
+) -> Result<(PathBuf, File)> {
+    let tmp = temp_path_for(final_path);
+    created.push(tmp.clone());
+
+    // A stale temp from an earlier aborted run would defeat the clone fast path.
+    if let Err(e) = std::fs::remove_file(&tmp) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            return Err(e.into());
+        }
+    }
+
+    // `fs::copy` carries permission bits over; a read-only original would leave
+    // a temp we cannot write, so that case takes the manual path.
+    let writable = !std::fs::metadata(final_path)?.permissions().readonly();
+    let fast_copied = writable && std::fs::copy(final_path, &tmp).is_ok();
+
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(!fast_copied)
+        .open(&tmp)?;
+    file.set_len(target_len)?;
+    if !fast_copied {
+        copy_original_into_temp(final_path, &mut file, target_len)?;
+    }
+    Ok((tmp, file))
+}
+
 /// Initialize rayon thread pool with container-aware CPU count
 fn init_rayon_pool() {
     RAYON_INIT.call_once(|| {
@@ -127,20 +166,15 @@ fn init_rayon_pool() {
 
 /// Get effective CPU count, accounting for container limits (cgroups)
 /// This is important for CI runners where available_parallelism() returns host CPUs
-fn get_effective_cpus() -> usize {
+pub(crate) fn get_effective_cpus() -> usize {
     init_rayon_pool();
     get_effective_cpus_internal()
 }
 
 /// Get ideal chunk size based on SIMD capability
 /// Values match par2cmdline-turbo's idealChunkSize settings
+#[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
 fn get_ideal_chunk_size() -> usize {
-    #[cfg(target_arch = "aarch64")]
-    {
-        // NEON: 8KB matches par2cmdline-turbo's idealChunkSize for ARM
-        8 * 1024
-    }
-
     #[cfg(target_arch = "x86_64")]
     {
         // Detect x86 SIMD level at runtime
@@ -162,7 +196,7 @@ fn get_ideal_chunk_size() -> usize {
         }
     }
 
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    #[cfg(not(target_arch = "x86_64"))]
     {
         // Generic fallback: 32KB
         32 * 1024
@@ -217,208 +251,286 @@ fn get_effective_cpus_internal() -> usize {
 /// Type alias for chunk write operations: (block_idx, chunk_offset, data)
 type ChunkWrites = Vec<(usize, u64, Vec<u8>)>;
 
-#[cfg(not(unix))]
-thread_local! {
-    static FILE_HANDLE_CACHE: RefCell<HashMap<PathBuf, File>> = RefCell::new(HashMap::new());
+/// Precomputed, chunk-independent reconstruction coefficients.
+///
+/// On AArch64 this is a direct decode matrix (available blocks -> missing
+/// blocks) evaluated with the multi-source NEON kernel; elsewhere it is the
+/// recorded Gaussian elimination replayed per chunk.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+type ReconstructionPlan = crate::par2_rs::DecodeMatrix;
+#[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+type ReconstructionPlan = crate::par2_rs::ReconstructionTransform;
+
+/// Everything needed to read a chunk of any data or recovery block.
+struct BlockReader<'a> {
+    block_size: usize,
+    total_blocks: usize,
+    block_to_file: &'a HashMap<usize, (FileHash, usize)>,
+    input_files: &'a HashMap<FileHash, File>,
+    recovery_blocks: &'a [crate::parser::RecoveryBlock],
+    recovery_file_handles: &'a HashMap<PathBuf, File>,
 }
 
-// Thread-local buffer pool to reduce allocations in hot paths
-// Each thread gets its own pool to avoid contention
-thread_local! {
-    static BUFFER_POOL: UnsafeCell<Vec<Vec<u8>>> = const { UnsafeCell::new(Vec::new()) };
+impl BlockReader<'_> {
+    /// Fill `buf` with the bytes of block `block_idx` starting at `offset`,
+    /// zero-padding past the end of the stored data. Positioned reads need no
+    /// shared file cursor, so every worker reads through the same handles.
+    fn read_into(
+        &self,
+        block_idx: usize,
+        offset: usize,
+        buf: &mut [u8],
+    ) -> std::result::Result<(), String> {
+        let (file, position, available) = if block_idx < self.total_blocks {
+            let &(file_id, block_in_file) =
+                self.block_to_file.get(&block_idx).ok_or_else(|| {
+                    format!("Block {} not found in self.block_to_file map", block_idx)
+                })?;
+            let file = self
+                .input_files
+                .get(&file_id)
+                .ok_or_else(|| "Input file handle not found".to_string())?;
+            let position = (block_in_file as u64) * (self.block_size as u64) + offset as u64;
+            (file, position, buf.len())
+        } else {
+            let rec_idx = block_idx - self.total_blocks;
+            let rec_block = self
+                .recovery_blocks
+                .get(rec_idx)
+                .ok_or_else(|| format!("Recovery block {} out of range", rec_idx))?;
+            let stored = match (
+                &rec_block.data,
+                self.recovery_file_handles.get(&rec_block.file_path),
+            ) {
+                (Some(data), _) => {
+                    let start = offset.min(data.len());
+                    let end = (offset + buf.len()).min(data.len());
+                    buf[..end - start].copy_from_slice(&data[start..end]);
+                    end - start
+                }
+                (None, Some(file)) => {
+                    let available = buf
+                        .len()
+                        .min((rec_block.data_length as usize).saturating_sub(offset));
+                    let position = rec_block.data_offset + offset as u64;
+                    // Shares the positioned-read tail below.
+                    let read = crate::verify::read_full_at(file, &mut buf[..available], position)
+                        .map_err(|err| format!("Recovery read failed: {}", err))?;
+                    read
+                }
+                (None, None) => {
+                    let chunk = rec_block
+                        .read_chunk(offset, buf.len())
+                        .map_err(|err| format!("Recovery block read failed: {}", err))?;
+                    buf[..chunk.len()].copy_from_slice(&chunk);
+                    chunk.len()
+                }
+            };
+            buf[stored..].fill(0);
+            return Ok(());
+        };
+
+        let read = crate::verify::read_full_at(file, &mut buf[..available], position)
+            .map_err(|err| format!("Read failed: {}", err))?;
+        buf[read..].fill(0);
+        Ok(())
+    }
 }
 
-/// Get a buffer from the thread-local pool, or allocate a new one
-/// The buffer is guaranteed to have at least `size` capacity
-fn get_pooled_buffer(size: usize) -> Vec<u8> {
-    BUFFER_POOL.with(|pool| {
-        // SAFETY: We're the only thread accessing this pool
-        let pool = unsafe { &mut *pool.get() };
-        if let Some(mut buf) = pool.pop() {
-            if buf.capacity() >= size {
-                buf.clear();
-                buf.resize(size, 0);
-                return buf;
-            }
-            // Buffer too small, drop it and allocate new
+/// Bytes of source blocks buffered per reconstruction round on AArch64.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+fn source_batch(block_size: usize, sources: usize) -> usize {
+    crate::encoder::batch_blocks(block_size).min(sources).max(1)
+}
+
+/// Reconstruct every damaged block in full (AArch64).
+///
+/// Decoding is a matrix-times-blocks product, exactly like encoding, so it
+/// runs on the same engine: whole source blocks are read a batch at a time
+/// (in parallel, with large positioned reads) and folded into every output.
+/// Returns `None` if cancelled.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+fn reconstruct_blocks(
+    reader: &BlockReader<'_>,
+    plan: &ReconstructionPlan,
+    damaged_block_indices: &[usize],
+    sources: &[usize],
+    cancel: Option<&AtomicBool>,
+    on_batch_done: impl Fn(u64),
+) -> Option<Result<ChunkWrites>> {
+    let block_size = reader.block_size;
+    let batch = source_batch(block_size, sources.len());
+    let mut outputs: Vec<Vec<u8>> = damaged_block_indices
+        .iter()
+        .map(|_| vec![0u8; block_size])
+        .collect();
+
+    let read_batch = |blocks: &[usize], buffer: &mut [u8]| {
+        buffer[..blocks.len() * block_size]
+            .par_chunks_mut(block_size)
+            .zip(blocks.par_iter())
+            .try_for_each(|(slot, &block)| reader.read_into(block, 0, slot))
+    };
+    let failed = |e: String| {
+        Some(Err(Par2Error::RepairFailed(format!(
+            "Streaming RS reconstruction failed: {}",
+            e
+        ))))
+    };
+
+    // Two buffers: while one batch is being folded into the outputs, the next
+    // one is already being read.
+    let mut rounds = sources.chunks(batch);
+    let mut current = vec![0u8; batch * block_size];
+    let mut upcoming = if sources.len() > batch {
+        vec![0u8; batch * block_size]
+    } else {
+        Vec::new()
+    };
+    let Some(mut blocks) = rounds.next() else {
+        return Some(Ok(Vec::new()));
+    };
+    if let Err(e) = read_batch(blocks, &mut current) {
+        return failed(e);
+    }
+
+    for round in 0.. {
+        if is_cancelled(cancel) {
+            return None;
         }
-        vec![0u8; size]
-    })
+        let next_blocks = rounds.next();
+        let batch_sources: Vec<&[u8]> = current[..blocks.len() * block_size]
+            .chunks_exact(block_size)
+            .collect();
+        let coeffs = plan.columns(round * batch, blocks.len());
+        let ((), next_read) = rayon::join(
+            || crate::encoder::muladd_matrix(&mut outputs, &batch_sources, &coeffs),
+            || next_blocks.map_or(Ok(()), |next| read_batch(next, &mut upcoming)),
+        );
+        if let Err(e) = next_read {
+            return failed(e);
+        }
+        on_batch_done(round as u64 + 1);
+
+        match next_blocks {
+            Some(next) => {
+                blocks = next;
+                std::mem::swap(&mut current, &mut upcoming);
+            }
+            None => break,
+        }
+    }
+
+    Some(Ok(damaged_block_indices
+        .iter()
+        .copied()
+        .zip(outputs)
+        .map(|(idx, data)| (idx, 0u64, data))
+        .collect()))
 }
 
-/// Process a single chunk of repair data
-/// Extracted for use with static thread pool
+/// Chunk size for the per-chunk reconstruction used off AArch64, inspired by
+/// par2cmdline-turbo: an ideal size per SIMD level, adapted to the block size
+/// and thread count.
+#[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+fn chunk_size_for(block_size: usize, num_cpus: usize) -> usize {
+    // Ideal chunk size varies by SIMD capability (matches par2cmdline-turbo's values)
+    let ideal_chunk_size = get_ideal_chunk_size();
+
+    // Calculate chunk size similar to turbo's calcChunkSize()
+    // Target: split work evenly across threads with ~4 chunks per thread for load balancing
+    let target_chunks_per_thread = 4;
+    let target_chunks = num_cpus * target_chunks_per_thread;
+
+    // Start with block_size / target_chunks, but respect ideal_chunk_size
+    let mut chunk_size = if block_size <= ideal_chunk_size * num_cpus {
+        // Small blocks: just divide evenly by thread count
+        (block_size / num_cpus).max(4096)
+    } else {
+        // Large blocks: use ideal chunk size, adjusted for thread count
+        let per_thread_chunk = block_size / num_cpus;
+        if per_thread_chunk <= ideal_chunk_size / 2 {
+            // Per-thread work is small, use simple division
+            (block_size / target_chunks).max(4096)
+        } else {
+            // Per-thread work is large enough, use ideal-based sizing
+            let chunks_per_thread = (per_thread_chunk / ideal_chunk_size).max(1);
+            block_size / (num_cpus * chunks_per_thread)
+        }
+    };
+
+    // Allow environment override
+    if let Ok(min_chunk_str) = std::env::var("PAR2_MIN_CHUNK") {
+        if let Ok(min_chunk) = min_chunk_str.parse::<usize>() {
+            chunk_size = chunk_size.max(min_chunk);
+        }
+    }
+
+    // Clamp to valid range (handle small block sizes where block_size < 4096)
+    let min_chunk = 4096.min(block_size);
+    chunk_size = chunk_size.clamp(min_chunk, block_size);
+    // Even (whole u16 symbols) and at least one symbol
+    let chunk_size = ((chunk_size / 2) * 2).max(2);
+
+    tracing::info!(
+        ideal_chunk_kb = ideal_chunk_size / 1024,
+        chunk_size,
+        num_chunks = block_size.div_ceil(chunk_size),
+        num_cpus,
+        "Optimized chunk size for performance"
+    );
+    chunk_size
+}
+
+/// Reconstruct one chunk of every damaged block (per-chunk path used off AArch64).
+#[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
 #[allow(clippy::too_many_arguments)]
 fn process_chunk(
     chunk_idx: usize,
     chunk_size: usize,
-    block_size: usize,
-    total_blocks: usize,
-    block_to_file: &HashMap<usize, (FileHash, usize)>,
-    #[allow(unused)] file_paths: &HashMap<FileHash, PathBuf>,
-    input_files: &HashMap<FileHash, File>,
-    recovery_blocks: &[crate::parser::RecoveryBlock],
-    recovery_file_handles: &HashMap<PathBuf, File>,
+    reader: &BlockReader<'_>,
     rs: &Par2ReedSolomon,
     damaged_block_indices: &[usize],
     good_indices: &[usize],
     present_recovery_indices: &[usize],
-    transform: &crate::par2_rs::ReconstructionTransform,
+    plan: &ReconstructionPlan,
 ) -> Result<Vec<(usize, u64, Vec<u8>)>> {
+    let block_size = reader.block_size;
     let chunk_offset = chunk_idx * chunk_size;
     let this_chunk_size = (block_size - chunk_offset).min(chunk_size);
 
-    // Storage for reconstructed chunks - Vec instead of HashMap since write_result is called in order
-    let mut reconstructed_chunks: Vec<Vec<u8>> = Vec::with_capacity(damaged_block_indices.len());
+    let reconstructed_chunks: Vec<Vec<u8>> = {
+        let mut read_block = |block_idx: usize, offset: usize, size: usize| {
+            let mut buffer = vec![0u8; size];
+            reader
+                .read_into(block_idx, offset, &mut buffer)
+                .map(|()| buffer)
+        };
+        // Storage for reconstructed chunks - write_result is called in order
+        let mut reconstructed_chunks: Vec<Vec<u8>> =
+            Vec::with_capacity(damaged_block_indices.len());
+        let mut write_result =
+            |_block_idx: usize, data: Vec<u8>| -> std::result::Result<(), String> {
+                reconstructed_chunks.push(data);
+                Ok(())
+            };
 
-    // Callback to read a block chunk on-demand
-    let mut read_block = |block_idx: usize,
-                          offset: usize,
-                          size: usize|
-     -> std::result::Result<Vec<u8>, String> {
-        if block_idx < total_blocks {
-            // Data block - read from file
-            if let Some(&(file_id, block_in_file)) = block_to_file.get(&block_idx) {
-                let block_byte_offset = (block_in_file as u64) * (block_size as u64);
-                let chunk_byte_offset = block_byte_offset + offset as u64;
-                let mut buffer = get_pooled_buffer(size);
-
-                #[cfg(unix)]
-                {
-                    let file = input_files
-                        .get(&file_id)
-                        .ok_or_else(|| "Input file handle not found".to_string())?;
-                    match FileExt::read_at(file, &mut buffer, chunk_byte_offset) {
-                        Ok(bytes_read) => {
-                            if bytes_read < size {
-                                buffer[bytes_read..].fill(0);
-                            }
-                            Ok(buffer)
-                        }
-                        Err(err) => Err(format!("Read failed: {}", err)),
-                    }
-                }
-                #[cfg(not(unix))]
-                {
-                    let file_path = file_paths
-                        .get(&file_id)
-                        .ok_or_else(|| "File ID not found in file_paths map".to_string())?;
-
-                    FILE_HANDLE_CACHE.with(|cache| {
-                        let mut cache = cache.borrow_mut();
-                        if !cache.contains_key(file_path) {
-                            match File::open(file_path) {
-                                Ok(f) => {
-                                    cache.insert(file_path.clone(), f);
-                                }
-                                Err(e) => return Err(format!("File open failed: {}", e)),
-                            }
-                        }
-                        let file = cache.get_mut(file_path).unwrap();
-                        file.seek(SeekFrom::Start(chunk_byte_offset))
-                            .map_err(|err| format!("Seek failed: {}", err))?;
-                        let bytes_read = file
-                            .read(&mut buffer)
-                            .map_err(|err| format!("Read failed: {}", err))?;
-                        if bytes_read < size {
-                            buffer[bytes_read..].fill(0);
-                        }
-                        Ok(buffer)
-                    })
-                }
-            } else {
-                Err(format!(
-                    "Block {} not found in block_to_file map",
-                    block_idx
-                ))
-            }
-        } else {
-            // Recovery block
-            let rec_idx = block_idx - total_blocks;
-            if rec_idx < recovery_blocks.len() {
-                let rec_block = &recovery_blocks[rec_idx];
-
-                if let Some(ref data) = rec_block.data {
-                    let start = offset.min(data.len());
-                    let end = (offset + size).min(data.len());
-                    let mut chunk = data[start..end].to_vec();
-                    chunk.resize(size, 0);
-                    return Ok(chunk);
-                }
-
-                let read_offset = rec_block.data_offset + offset as u64;
-                let bytes_to_read =
-                    size.min((rec_block.data_length as usize).saturating_sub(offset));
-                let mut buffer = get_pooled_buffer(size);
-
-                #[cfg(unix)]
-                {
-                    if let Some(file) = recovery_file_handles.get(&rec_block.file_path) {
-                        match FileExt::read_at(file, &mut buffer[..bytes_to_read], read_offset) {
-                            Ok(bytes_read) => {
-                                if bytes_read < bytes_to_read {
-                                    buffer[bytes_read..].fill(0);
-                                }
-                            }
-                            Err(err) => return Err(format!("Recovery read_at failed: {}", err)),
-                        }
-                        Ok(buffer)
-                    } else {
-                        let mut chunk = rec_block
-                            .read_chunk(offset, size)
-                            .map_err(|err| format!("Recovery block read failed: {}", err))?;
-                        chunk.resize(size, 0);
-                        Ok(chunk)
-                    }
-                }
-                #[cfg(not(unix))]
-                {
-                    FILE_HANDLE_CACHE.with(|cache| {
-                        let mut cache = cache.borrow_mut();
-                        if !cache.contains_key(&rec_block.file_path) {
-                            match File::open(&rec_block.file_path) {
-                                Ok(f) => {
-                                    cache.insert(rec_block.file_path.clone(), f);
-                                }
-                                Err(e) => return Err(format!("Recovery file open failed: {}", e)),
-                            }
-                        }
-                        let file = cache.get_mut(&rec_block.file_path).unwrap();
-                        file.seek(SeekFrom::Start(read_offset))
-                            .map_err(|err| format!("Recovery seek failed: {}", err))?;
-                        let bytes_read = file
-                            .read(&mut buffer[..bytes_to_read])
-                            .map_err(|err| format!("Recovery read failed: {}", err))?;
-                        if bytes_read < bytes_to_read {
-                            buffer[bytes_read..].fill(0);
-                        }
-                        Ok(buffer)
-                    })
-                }
-            } else {
-                Err(format!("Recovery block {} out of range", rec_idx))
-            }
-        }
+        // Call streaming reconstruction with precomputed transformation
+        rs.reconstruct_streaming_chunk(
+            damaged_block_indices,
+            good_indices,
+            present_recovery_indices,
+            plan,
+            chunk_offset,
+            this_chunk_size,
+            &mut read_block,
+            &mut write_result,
+        )
+        .map_err(|e| {
+            Par2Error::RepairFailed(format!("Streaming RS reconstruction failed: {}", e))
+        })?;
+        reconstructed_chunks
     };
-
-    // Callback to write reconstructed chunk - called in order, so just push
-    let mut write_result = |_block_idx: usize, data: Vec<u8>| -> std::result::Result<(), String> {
-        reconstructed_chunks.push(data);
-        Ok(())
-    };
-
-    // Call streaming reconstruction with precomputed transformation
-    rs.reconstruct_streaming_chunk(
-        damaged_block_indices,
-        good_indices,
-        present_recovery_indices,
-        transform,
-        chunk_offset,
-        this_chunk_size,
-        &mut read_block,
-        &mut write_result,
-    )
-    .map_err(|e| Par2Error::RepairFailed(format!("Streaming RS reconstruction failed: {}", e)))?;
 
     // Verify we got all chunks and pair with block indices
     if reconstructed_chunks.len() != damaged_block_indices.len() {
@@ -438,24 +550,6 @@ fn process_chunk(
         .collect();
 
     Ok(writes)
-}
-
-/// Parallel repair with optimal CPU utilization
-#[allow(dead_code)]
-pub fn repair_files_parallel(
-    par2_data: &Par2File,
-    verification_result: &VerificationResult,
-    base_path: &Path,
-    progress_callback: Option<ProgressCallback>,
-) -> Result<()> {
-    repair_files_with_messages(
-        par2_data,
-        verification_result,
-        base_path,
-        progress_callback,
-        None,
-        None,
-    )
 }
 
 /// Parallel repair with message callback
@@ -482,7 +576,7 @@ pub fn repair_files_with_messages(
             "Invalid PAR2 data: block size is zero".to_string(),
         ));
     }
-    if par2_data.block_size % 4 != 0 || par2_data.block_size % 2 != 0 {
+    if !par2_data.block_size.is_multiple_of(4) || !par2_data.block_size.is_multiple_of(2) {
         return Err(Par2Error::InvalidFormat(
             "Invalid PAR2 data: block size not aligned".to_string(),
         ));
@@ -633,66 +727,28 @@ pub fn repair_files_with_messages(
     // Create Reed-Solomon codec with full recovery count for proper matrix dimensions
     let rs = Arc::new(Par2ReedSolomon::new(total_blocks, total_recovery_count));
 
-    // Chunk size calculation inspired by par2cmdline-turbo
-    // Their approach: idealChunkSize varies by SIMD level, then adapt based on slice size
-    // Key insight: with single sync point, we can use larger chunks (less overhead)
     let num_cpus = get_effective_cpus();
 
-    // Ideal chunk size varies by SIMD capability (matches par2cmdline-turbo's values)
-    let ideal_chunk_size = get_ideal_chunk_size();
-
-    // Calculate chunk size similar to turbo's calcChunkSize()
-    // Target: split work evenly across threads with ~4 chunks per thread for load balancing
-    let target_chunks_per_thread = 4;
-    let target_chunks = num_cpus * target_chunks_per_thread;
-
-    // Start with block_size / target_chunks, but respect ideal_chunk_size
-    let mut chunk_size = if block_size <= ideal_chunk_size * num_cpus {
-        // Small blocks: just divide evenly by thread count
-        (block_size / num_cpus).max(4096)
-    } else {
-        // Large blocks: use ideal chunk size, adjusted for thread count
-        let per_thread_chunk = block_size / num_cpus;
-        if per_thread_chunk <= ideal_chunk_size / 2 {
-            // Per-thread work is small, use simple division
-            (block_size / target_chunks).max(4096)
-        } else {
-            // Per-thread work is large enough, use ideal-based sizing
-            let chunks_per_thread = (per_thread_chunk / ideal_chunk_size).max(1);
-            block_size / (num_cpus * chunks_per_thread)
-        }
+    // Off AArch64 the blocks are reconstructed chunk by chunk; on AArch64 whole
+    // blocks go through the matrix engine and progress counts source batches.
+    #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+    let chunk_size = chunk_size_for(block_size, num_cpus);
+    #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+    let (num_chunks, total_chunks) = {
+        let chunks = block_size.div_ceil(chunk_size);
+        (chunks, chunks as u64)
     };
-
-    // Allow environment override
-    if let Ok(min_chunk_str) = std::env::var("PAR2_MIN_CHUNK") {
-        if let Ok(min_chunk) = min_chunk_str.parse::<usize>() {
-            chunk_size = chunk_size.max(min_chunk);
-        }
-    }
-
-    // Clamp to valid range (handle small block sizes where block_size < 4096)
-    let min_chunk = 4096.min(block_size);
-    chunk_size = chunk_size.clamp(min_chunk, block_size);
-    let chunk_size = (chunk_size / 2) * 2; // Ensure even for u16 alignment
-    let chunk_size = chunk_size.max(2); // Ensure at least 2 bytes for u16 alignment
-    let num_chunks = block_size.div_ceil(chunk_size);
-    let total_chunks = num_chunks as u64;
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    let (num_chunks, total_chunks) = {
+        // Sources are all good data blocks plus one recovery block per damaged block.
+        let batch = source_batch(block_size, total_blocks);
+        (1usize, total_blocks.div_ceil(batch) as u64)
+    };
     let report_every = (total_chunks / 100).max(1);
 
     if let Some(ref cb) = progress_callback {
         cb(Par2Operation::Repairing, 0, total_chunks);
     }
-
-    let num_damaged = damaged_block_indices.len();
-    tracing::info!(
-        ideal_chunk_kb = ideal_chunk_size / 1024,
-        chunk_size,
-        chunk_size_kb = chunk_size / 1000,
-        num_chunks,
-        num_cpus,
-        num_damaged,
-        "Optimized chunk size for performance"
-    );
 
     // Identify ALL good block indices
     // Reed-Solomon reconstruction needs ALL present blocks for correct math
@@ -756,8 +812,9 @@ pub fn repair_files_with_messages(
                 .create(true)
                 .truncate(true)
                 .open(&tmp)?;
-            file.set_len(length)?;
+            // Recorded before sizing so a failure there still gets cleaned up.
             created.push(tmp.clone());
+            file.set_len(length)?;
             Ok((tmp, file))
         };
 
@@ -788,9 +845,8 @@ pub fn repair_files_with_messages(
                 let original_ro = OpenOptions::new().read(true).open(&final_path)?;
 
                 // Create the temp and seed it with the original's contents.
-                let (tmp, mut tmp_file) =
-                    open_temp(&final_path, file_info.length, &mut created_temps)?;
-                copy_original_into_temp(&final_path, &mut tmp_file, file_info.length)?;
+                let (tmp, tmp_file) =
+                    seed_temp_from_original(&final_path, file_info.length, &mut created_temps)?;
 
                 output_files.insert(*file_id, tmp_file);
                 input_files.insert(*file_id, original_ro);
@@ -821,11 +877,9 @@ pub fn repair_files_with_messages(
         }
     }
 
-    // Log system info for debugging (no longer used for batch sizing)
     tracing::info!(
         num_cpus,
         num_chunks,
-        chunk_size,
         damaged_blocks = damaged_block_indices.len(),
         recovery_blocks = recovery_blocks.len(),
         "Parallel repair configuration"
@@ -834,7 +888,7 @@ pub fn repair_files_with_messages(
     // Prepare indices for streaming API and compute the Gaussian-elimination
     // transformation ONCE for all chunks. Wrapped so any failure here (after
     // temp files were created) cleans them up and leaves originals untouched.
-    let prep_result: Result<(Vec<usize>, crate::par2_rs::ReconstructionTransform)> = (|| {
+    let prep_result: Result<(Vec<usize>, ReconstructionPlan)> = (|| {
         let mut present_recovery_indices: Vec<usize> = Vec::with_capacity(recovery_blocks.len());
         for i in 0..recovery_blocks.len() {
             let idx = total_blocks
@@ -843,22 +897,29 @@ pub fn repair_files_with_messages(
             present_recovery_indices.push(idx);
         }
 
-        // CRITICAL: Compute Gaussian elimination transformation ONCE for all chunks
+        // CRITICAL: Compute the reconstruction coefficients ONCE for all chunks
         // This is the key optimization - avoid O(m³) work per chunk!
-        let transform = rs
-            .compute_reconstruction_transform(
-                &damaged_block_indices,
-                &good_indices,
-                &present_recovery_indices,
-                &recovery_exponents,
-            )
-            .map_err(|e| {
-                Par2Error::RepairFailed(format!("Failed to compute transformation: {}", e))
-            })?;
-        Ok((present_recovery_indices, transform))
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        let plan = rs.compute_decode_matrix(
+            &damaged_block_indices,
+            &good_indices,
+            &present_recovery_indices,
+            &recovery_exponents,
+        );
+        #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+        let plan = rs.compute_reconstruction_transform(
+            &damaged_block_indices,
+            &good_indices,
+            &present_recovery_indices,
+            &recovery_exponents,
+        );
+        let plan = plan.map_err(|e| {
+            Par2Error::RepairFailed(format!("Failed to compute transformation: {}", e))
+        })?;
+        Ok((present_recovery_indices, plan))
     })();
 
-    let (present_recovery_indices, transform) = match prep_result {
+    let (present_recovery_indices, plan) = match prep_result {
         Ok(v) => v,
         Err(e) => {
             cleanup_temp_files(&created_temps);
@@ -866,108 +927,72 @@ pub fn repair_files_with_messages(
         }
     };
 
-    tracing::info!(
-        "Gaussian elimination computed once (will be reused for all {} chunks)",
-        num_chunks
-    );
-
-    // Single parallel phase: process ALL chunks in one rayon::scope
-    // This matches par2cmdline-turbo's approach: static work distribution, single sync point
-    // Benefits:
-    // - Only 1 sync point instead of 10-20 (mega-batches)
-    // - No work-stealing overhead - each thread processes contiguous chunks
-    // - Better cache locality within each thread's work range
-    let num_threads = get_effective_cpus();
-
-    tracing::debug!(
-        num_chunks,
-        num_threads,
-        chunks_per_thread = num_chunks.div_ceil(num_threads),
-        "Single-phase parallel repair (1 sync point)"
-    );
-
-    // Pre-allocate result storage for ALL chunks
-    // With 100KB chunks on a 1GB file = ~10K chunks, each result is small (just write coords)
-    let results: Vec<UnsafeCell<Option<Result<ChunkWrites>>>> =
-        (0..num_chunks).map(|_| UnsafeCell::new(None)).collect();
-
-    // SAFETY: Each thread writes to disjoint indices
-    struct ResultsWrapper<'a>(&'a [UnsafeCell<Option<Result<ChunkWrites>>>]);
-    unsafe impl<'a> Sync for ResultsWrapper<'a> {}
-    let results_wrapper = ResultsWrapper(&results);
-
-    // Static distribution: divide chunks evenly across threads
-    let chunks_per_thread = num_chunks.div_ceil(num_threads);
-
-    let chunks_done = Arc::new(AtomicU64::new(0));
-    let progress_callback = progress_callback.clone();
-    // Shared flag set when any worker observes cancellation, so the main thread
-    // can detect it after the scope (the compute phase only touches temp files).
-    let observed_cancel = Arc::new(AtomicBool::new(false));
-    rayon::scope(|s| {
-        for thread_id in 0..num_threads {
-            let start = thread_id * chunks_per_thread;
-            let end = (start + chunks_per_thread).min(num_chunks);
-
-            if start >= num_chunks {
-                break;
+    let reader = BlockReader {
+        block_size,
+        total_blocks,
+        block_to_file: &block_to_file,
+        input_files: &input_files,
+        recovery_blocks: &recovery_blocks,
+        recovery_file_handles: &recovery_file_handles,
+    };
+    let report_progress = |done: u64| {
+        if let Some(ref cb) = progress_callback {
+            if done == total_chunks || done.is_multiple_of(report_every) {
+                cb(Par2Operation::Repairing, done, total_chunks);
             }
-
-            // Borrow all the data we need (rayon::scope allows this)
-            let block_to_file = &block_to_file;
-            let file_paths = &file_paths;
-            let input_files = &input_files;
-            let recovery_blocks = &recovery_blocks;
-            let recovery_file_handles = &recovery_file_handles;
-            let rs = &rs;
-            let damaged_block_indices = &damaged_block_indices;
-            let good_indices = &good_indices;
-            let present_recovery_indices = &present_recovery_indices;
-            let transform = &transform;
-            let results_wrapper = &results_wrapper;
-            let progress_callback = progress_callback.clone();
-            let chunks_done = Arc::clone(&chunks_done);
-            let observed_cancel = Arc::clone(&observed_cancel);
-
-            // Each thread gets exactly one task - processes contiguous range of chunks
-            s.spawn(move |_| {
-                for chunk_idx in start..end {
-                    // Cancellation only aborts the (temp-file-only) compute phase.
-                    // Originals are never written here, so breaking out is safe.
-                    if is_cancelled(cancel) || observed_cancel.load(Ordering::Relaxed) {
-                        observed_cancel.store(true, Ordering::Relaxed);
-                        break;
-                    }
-                    let result = process_chunk(
-                        chunk_idx,
-                        chunk_size,
-                        block_size,
-                        total_blocks,
-                        block_to_file,
-                        file_paths,
-                        input_files,
-                        recovery_blocks,
-                        recovery_file_handles,
-                        rs,
-                        damaged_block_indices,
-                        good_indices,
-                        present_recovery_indices,
-                        transform,
-                    );
-                    // SAFETY: Each thread writes to disjoint indices
-                    unsafe {
-                        *results_wrapper.0[chunk_idx].get() = Some(result);
-                    }
-                    if let Some(ref cb) = progress_callback {
-                        let done = chunks_done.fetch_add(1, Ordering::Relaxed) + 1;
-                        if done == total_chunks || done % report_every == 0 {
-                            cb(Par2Operation::Repairing, done, total_chunks);
-                        }
-                    }
-                }
-            });
         }
-    }); // Single sync point here - all processing complete
+    };
+    // Shared flag set when any worker observes cancellation, so the main thread
+    // can detect it after the parallel phase (which only touches temp files).
+    let observed_cancel = AtomicBool::new(false);
+
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    let mut results: Vec<Option<Result<ChunkWrites>>> = {
+        let sources: Vec<usize> = good_indices
+            .iter()
+            .chain(present_recovery_indices.iter())
+            .copied()
+            .collect();
+        vec![reconstruct_blocks(
+            &reader,
+            &plan,
+            &damaged_block_indices,
+            &sources,
+            cancel,
+            report_progress,
+        )]
+    };
+
+    #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+    let mut results: Vec<Option<Result<ChunkWrites>>> = {
+        let chunks_done = AtomicU64::new(0);
+        (0..num_chunks)
+            .into_par_iter()
+            .map(|chunk_idx| {
+                // Cancellation only aborts the (temp-file-only) compute phase.
+                // Originals are never written here, so skipping is safe.
+                if is_cancelled(cancel) || observed_cancel.load(Ordering::Relaxed) {
+                    observed_cancel.store(true, Ordering::Relaxed);
+                    return None;
+                }
+                let result = process_chunk(
+                    chunk_idx,
+                    chunk_size,
+                    &reader,
+                    &rs,
+                    &damaged_block_indices,
+                    &good_indices,
+                    &present_recovery_indices,
+                    &plan,
+                );
+                report_progress(chunks_done.fetch_add(1, Ordering::Relaxed) + 1);
+                Some(result)
+            })
+            .collect() // Single sync point here - all processing complete
+    };
+    if results.iter().any(Option::is_none) {
+        observed_cancel.store(true, Ordering::Relaxed);
+    }
 
     // If cancellation was observed during the compute phase, abort now. Only
     // temp files exist; the originals are byte-identical to before this call.
@@ -982,8 +1007,8 @@ pub fn repair_files_with_messages(
     // cleans up the temp files and leaves the originals untouched.
     let write_phase: Result<()> = (|| {
         let mut total_writes = 0;
-        for (chunk_idx, result_cell) in results.iter().enumerate() {
-            let chunk_result = unsafe { (*result_cell.get()).take() }.ok_or_else(|| {
+        for (chunk_idx, result_slot) in results.iter_mut().enumerate() {
+            let chunk_result = result_slot.take().ok_or_else(|| {
                 Par2Error::RepairFailed(format!("Chunk {} was not processed", chunk_idx))
             })?;
 
@@ -1028,9 +1053,12 @@ pub fn repair_files_with_messages(
             );
         }
 
-        // Flush all temp files to disk before renaming.
+        // Make the temp files durable before they replace the originals: once
+        // the rename happens the old data is gone, so the new data must not
+        // exist only in the page cache.
         for (_file_id, file) in output_files.iter_mut() {
             file.flush()?;
+            file.sync_all()?;
         }
         Ok(())
     })();
