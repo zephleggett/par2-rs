@@ -491,10 +491,10 @@ impl Par2ReedSolomon {
         block_size: usize,
         chunk_size: usize,
     ) -> Result<StreamingEncoder, String> {
-        if block_size % 2 != 0 {
+        if !block_size.is_multiple_of(2) {
             return Err("Block size must be multiple of 2".to_string());
         }
-        if chunk_size % 2 != 0 {
+        if !chunk_size.is_multiple_of(2) {
             return Err("Chunk size must be multiple of 2".to_string());
         }
         if chunk_size > block_size {
