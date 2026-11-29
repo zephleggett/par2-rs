@@ -95,13 +95,13 @@ repairer.repair_with_progress(true, false, Some(progress))?;
 
 ## Performance
 
-Apple M1 Pro, 1 GiB of random data, 10% redundancy, 100 MiB damaged:
+Apple M1 Pro, 1 GiB of random data, 10% redundancy, 100 MiB damaged, same block size for both tools:
 
 | | par2-rs | par2cmdline-turbo |
 |---|---|---|
-| Create | 1.8 s | 2.6 s |
-| Verify | 0.10 s | 2.0 s |
-| Repair | 1.8 s | 7.9 s |
+| Create | 2.0 s | 2.1 s |
+| Verify | 0.13 s | 1.8 s |
+| Repair | 2.0 s | 7.3 s |
 
 x86 SIMD implementations (PCLMUL, AVX2, SSSE3) pass correctness tests but have not been benchmarked on physical hardware.
 
